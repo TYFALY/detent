@@ -1,4 +1,4 @@
-//! `detent` — index, solve, render, serve MCP, benchmark.
+//! `detent` — index, find moments, solve, render, serve MCP, benchmark.
 
 mod bench;
 
@@ -92,6 +92,32 @@ enum Cmd {
         /// 9.5 for Instagram's web upload limit.
         #[arg(long)]
         max_size_mb: Option<f64>,
+    },
+    /// Rank the best short-form moments of an indexed file.
+    Moments {
+        /// `index.json` written by `detent index`.
+        index: PathBuf,
+        /// How many moments.
+        #[arg(short = 'n', long, default_value_t = 10)]
+        count: usize,
+        /// Shortest moment in seconds.
+        #[arg(long, default_value_t = 15.0)]
+        min: f64,
+        /// Longest moment in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        max: f64,
+        /// Preferred length in seconds.
+        #[arg(long)]
+        target: Option<f64>,
+        /// Rank moments that say this word or phrase first (repeatable).
+        #[arg(short = 'k', long = "keyword")]
+        keywords: Vec<String>,
+        /// Write the full report (with text) as JSON here.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Print the report as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Check a clip against a campaign's rules before posting.
     Check {
@@ -210,6 +236,27 @@ fn main() -> Result<()> {
             preview,
             max_size_mb,
         } => render(&timeline, &out, quality, encoder, preview, max_size_mb),
+        Cmd::Moments {
+            index,
+            count,
+            min,
+            max,
+            target,
+            keywords,
+            out,
+            json,
+        } => {
+            let secs = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
+            let q = detent_core::moments::MomentQuery {
+                count: Some(count),
+                min_ms: Some(secs(min)),
+                max_ms: Some(secs(max)),
+                target_ms: target.map(secs),
+                keywords,
+                ..Default::default()
+            };
+            moments(&index, &q, out.as_deref(), json)
+        }
         Cmd::Check {
             rules,
             timeline,
@@ -334,6 +381,53 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn read_index_file(p: &Path) -> Result<MediaIndex> {
     MediaIndex::from_json(&std::fs::read_to_string(p)?)
         .with_context(|| format!("reading {}", p.display()))
+}
+
+fn moments(
+    index: &Path,
+    q: &detent_core::moments::MomentQuery,
+    out: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let idx = read_index_file(index)?;
+    let r = detent_core::moments::find_moments(&idx, q);
+    if let Some(p) = out {
+        std::fs::write(p, serde_json::to_vec_pretty(&r)?)
+            .with_context(|| format!("writing {}", p.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    let mmss = |ms: u64| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60);
+    println!(
+        "{} moment(s) from {} scored windows",
+        r.moments.len(),
+        r.candidates_scored
+    );
+    for m in &r.moments {
+        let line: String = m.opening_line.chars().take(70).collect();
+        println!(
+            "{:>2}. {}-{} ({:>4.1}s) score {:.2} hook {:.2}  \"{}\"",
+            m.rank,
+            mmss(m.start_ms),
+            mmss(m.end_ms),
+            (m.end_ms - m.start_ms) as f64 / 1000.0,
+            m.score,
+            m.hook_score,
+            line
+        );
+        println!(
+            "      {}  [{}-{} ms]",
+            m.why.join("; "),
+            m.start_ms,
+            m.end_ms
+        );
+    }
+    for n in &r.notes {
+        println!("  note: {n}");
+    }
+    Ok(())
 }
 
 fn solve(

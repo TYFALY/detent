@@ -4,6 +4,7 @@
 //! indexing and Semantic EDL engine.
 //!
 //! * [`index`] — `MediaIndex`, the compact multi-modal telemetry of a source.
+//! * [`moments`] — ranks the best short-form windows of a long recording.
 //! * [`edl`] — `SemanticEdl`, the strict schema an LLM is allowed to emit.
 //! * [`solver`] — `EdlSolver`, which turns intent into a frame-exact timeline.
 //! * [`dsp`] — streaming loudness / ZCR / spectral-flux analysis.
@@ -28,6 +29,7 @@ pub mod dsp;
 pub mod edl;
 pub mod error;
 pub mod index;
+pub mod moments;
 pub mod solver;
 pub mod spring;
 pub mod testkit;

@@ -104,8 +104,8 @@ fn lists_tools_with_strict_schemas() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names.len(),
-        5,
-        "index_media, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign: {names:?}"
+        6,
+        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign: {names:?}"
     );
     let solve = tools
         .iter()
@@ -173,6 +173,17 @@ fn index_solve_render_round_trip() {
         "contact sheet is attached"
     );
     let index_path = idx["index_path"].as_str().unwrap().to_owned();
+
+    let m = c.call(
+        "find_moments",
+        json!({"index_path": index_path, "min_ms": 3000, "max_ms": 6000, "count": 3}),
+    );
+    assert_ne!(m["isError"], json!(true), "{m}");
+    let moments = text(&m);
+    let first = &moments["moments"][0];
+    assert_eq!(first["rank"], 1, "{moments}");
+    let len = first["end_ms"].as_u64().unwrap() - first["start_ms"].as_u64().unwrap();
+    assert!((3000..=6000).contains(&len), "{moments}");
 
     // Out-of-range clip → structured issues the model can act on.
     let bad = c.call(

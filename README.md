@@ -26,6 +26,7 @@ detent: 5 cuts snapped into breath gaps, 0 inside words, dead air removed,
 
 | Short-form craft | How detent does it |
 |---|---|
+| Find the clips in a 2-hour VOD | `detent moments` / `find_moments` scores every sentence-bounded 15-60 s window (vocal energy, emphasis peaks, hook wording in the first 3 s, payoff at the end, dead air, wordless laughs and shouts, shot variety) and returns the best non-overlapping ones with their text and reasons in under a second, so the model judges 10 candidates instead of reading the whole transcript |
 | Cut the preamble, open on the hook | The model scores every clip's `hook_score`; the solver warns when a stronger hook is buried |
 | Kill dead air (> 0.2 s) | `tighten` splits clips at every silence or breath longer than the threshold and never touches a word |
 | Seamless conversation cuts | Automatic J/L-cuts (150-300 ms): the audio cut moves when both sides have a pause, the picture cut moves when only one side does or when no face is on screen, plus 15-25 ms equal-power crossfades on every splice. They also work into and out of slow-mo clips and clips from files with no sound |
@@ -92,8 +93,8 @@ flowchart LR
 | `detent-core` | `MediaIndex`, `SemanticEdl` schema, streaming DSP, spring camera, caption chunker, `EdlSolver`, `ResolvedTimeline` + invariant checker | none (pure) |
 | `detent-indexer` | Decoder traits, FFmpeg streaming decoders, shot detection, face detection (pure Rust) with saliency fallback, freeze and timestamp-gap detection, contact sheets, `whisper` / `onnx` adapters | FFmpeg child processes |
 | `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview | FFmpeg child processes |
-| `detent-mcp` | `rmcp` stdio server with five tools | stdio |
-| `detent-cli` | `detent index · solve · render · check · mcp · schema · encoders · bench` | filesystem |
+| `detent-mcp` | `rmcp` stdio server with six tools | stdio |
+| `detent-cli` | `detent index · moments · solve · render · check · mcp · schema · encoders · bench` | filesystem |
 
 ## Quick start
 
@@ -155,6 +156,23 @@ solved 5 clip(s) → 1080x1920@60.000 (45.18s), 7 adjustment(s)
 
 `detent schema edl` prints the JSON Schema the model is held to.
 
+### Find the best moments of a long file
+
+```bash
+detent moments talk.mp4.detent/index.json -n 10 --min 15 --max 60
+```
+
+Every window that starts and ends on a sentence or pause boundary is scored. Each signal is a percentile within that file, so a calm podcast and a screaming stream are ranked on the same scale. Real output on the 8.7-minute commentary video from *Real-footage results* (3,168 windows scored in 0.7 s including loading the index):
+
+```text
+ 3. 3:22-3:44 (22.6s) score 0.80 hook 0.80  "A CS2 player received a vachnett ban after hitting a scout shot."
+      many emphasis peaks (top 1%); hook wording in the first line; builds to a peak near the end; dense speech, little dead air
+ 5. 0:56-1:26 (29.3s) score 0.74 hook 0.90  "Imagine, like, I swear, a ton of people were buying glove cases as inv"
+      many emphasis peaks (top 3%); hook wording in the first line; strong first 3 seconds (top 8%); dense speech, little dead air
+```
+
+`-k "glove case"` ranks windows that say a word or phrase first (repeatable); `--json` or `-o moments.json` gives the full text. Over MCP, `find_moments` also takes `within_ms` and `exclude_ms` (the ranges already used), so asking for "10 more" never repeats a clip. Without a transcript the boundaries come from pauses, and the wording signals stay neutral.
+
 ### A folder of footage (paid clipping campaigns)
 
 Campaigns hand out a folder of official clips, not one long video. Index the folder once, then point clips at files with `source` (0 is the index you pass first, 1 the first `--source`, and so on); [`examples/multisource.json`](examples/multisource.json) mixes three files with on-screen text and a slow-mo replay.
@@ -196,6 +214,7 @@ For Claude Desktop, add this to `claude_desktop_config.json`:
 | Tool | Input | Returns |
 |---|---|---|
 | `index_media` | `path`, optional `transcript_json`, `whisper_model`, `language`, `out_dir` | `index_path`, a bounded **digest** (sentence-level phrases with ms timings, natural cut windows, emphasis peaks, shot changes, a 240-point loudness curve, and a `framing_hint` such as `PipFacecam`), and the contact sheet as an image |
+| `find_moments` | `index_path`, optional `count`, `min_ms`, `max_ms`, `target_ms`, `keywords`, `within_ms`, `exclude_ms` | the best non-overlapping moments: start/end ms, score, suggested `hook_score`, opening line, text, signal percentiles, reasons and caveats |
 | `inspect_keyframes` | `index_path`, `start_ms`, `end_ms`, grid size | a timestamped JPEG grid for that range |
 | `solve_and_validate_edl` | `index_path`, optional `extra_index_paths` (clip `source` 1, 2, …), `edl` (`SemanticEdl`) | `timeline_path`, frame-exact cut list, adjustments, diagnostics; or **all** validation issues as JSON pointers |
 | `render_timeline` | `resolved_timeline_path`, `output_path`, `quality`, `mode`, `encoder`, optional `max_size_mb` | encoder used, frames, fps, realtime factor, capped bitrate |

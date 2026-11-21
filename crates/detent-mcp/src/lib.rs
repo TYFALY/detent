@@ -6,6 +6,7 @@
 //!
 //! Tools:
 //! * `index_media` — index a file; returns a bounded digest + contact sheet.
+//! * `find_moments` — rank the best short-form windows of a long file.
 //! * `inspect_keyframes` — contact sheet for a time range (image content).
 //! * `solve_and_validate_edl` — run the solver; returns exact cuts and every
 //!   automatic adjustment, or JSON-pointer validation issues.
@@ -42,6 +43,7 @@ Workflow:
 1. index_media(path) → read `digest.phrases` (what is said, with ms timings), \
 `digest.cut_windows` (pauses where cuts sound natural), `digest.excitement_ms` (vocal emphasis) \
 and `digest.shots_ms`. Look at the contact sheet image to judge framing. If `digest.framing_hint` is `PipFacecam` (a small facecam over screen/game content), set `output.layout` to `FitBlur` so the content is not cropped away; use `Crop` for talking heads.
+For long files (streams, podcasts, anything over ~5 minutes) call find_moments(index_path) next: it ranks the best non-overlapping 15-60 s windows (energy, emphasis peaks, hook wording, payoff, dead air, laughs/shouts) with their text and reasons, so judge those instead of reading the whole transcript. Use `keywords` to find a topic, `exclude_ms` with the ranges already used to get more, and each moment's start_ms/end_ms/hook_score as the starting clip (trim inside it by meaning).
 2. Optionally inspect_keyframes(index_path, start_ms, end_ms) to verify a moment visually.
 3. solve_and_validate_edl(index_path, edl): choose clips by meaning (hook first), express camera \
 and audio intent only via presets. Cut points may be approximate: the solver snaps them into breath \
@@ -207,6 +209,49 @@ pub struct CheckParams {
     /// The exact caption that will be posted.
     #[serde(default)]
     pub caption: Option<String>,
+}
+
+/// `find_moments` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MomentsParams {
+    /// `index_path` returned by `index_media`.
+    pub index_path: String,
+    /// Number of moments (default 10, at most 50).
+    #[serde(default)]
+    pub count: Option<usize>,
+    /// Shortest moment in ms (default 15000).
+    #[serde(default)]
+    pub min_ms: Option<u64>,
+    /// Longest moment in ms (default 60000).
+    #[serde(default)]
+    pub max_ms: Option<u64>,
+    /// Preferred length in ms.
+    #[serde(default)]
+    pub target_ms: Option<u64>,
+    /// Rank moments that say one of these words or phrases first.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Only search inside `[start_ms, end_ms)`.
+    #[serde(default)]
+    pub within_ms: Option<(u64, u64)>,
+    /// `[start_ms, end_ms)` ranges already used; overlapping moments are skipped.
+    #[serde(default)]
+    pub exclude_ms: Vec<(u64, u64)>,
+}
+
+impl MomentsParams {
+    fn query(&self) -> detent_core::moments::MomentQuery {
+        detent_core::moments::MomentQuery {
+            count: self.count,
+            min_ms: self.min_ms,
+            max_ms: self.max_ms,
+            target_ms: self.target_ms,
+            keywords: self.keywords.clone(),
+            within_ms: self.within_ms,
+            exclude_ms: self.exclude_ms.clone(),
+        }
+    }
 }
 
 /// `solve_and_validate_edl` result.
@@ -510,6 +555,23 @@ plus the index_path needed by the other tools."
     }
 
     #[tool(
+        name = "find_moments",
+        description = "Rank the best short-form moments of an indexed file without reading the whole transcript: every window that starts and ends on a sentence or pause boundary is scored on vocal energy, emphasis peaks, hook strength of the first 3 s (delivery and wording), payoff near the end, speech density, wordless loud reactions (laughs, shouts) and shot variety, each as a percentile within this file. Returns the top non-overlapping moments with start/end ms, score, a suggested hook_score, the opening line, the text and plain reasons and caveats. Defaults: 10 moments of 15-60 s. Pass `exclude_ms` with already used ranges to get the next batch."
+    )]
+    async fn find_moments(&self, Parameters(p): Parameters<MomentsParams>) -> CallToolResult {
+        let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let idx = read_index(&p.index_path)?;
+            Ok(detent_core::moments::find_moments(&idx, &p.query()))
+        })
+        .await;
+        match res {
+            Ok(Ok(r)) => CallToolResult::success(vec![json_block(&r)]),
+            Ok(Err(e)) => tool_error(format!("find_moments failed: {e}")),
+            Err(e) => tool_error(format!("find_moments worker failed: {e}")),
+        }
+    }
+
+    #[tool(
         name = "inspect_keyframes",
         description = "Render a low-resolution timestamped contact sheet for [start_ms, end_ms) of an \
 indexed file, to visually verify framing, gestures or scene content before committing to a cut."
@@ -699,6 +761,7 @@ mod tests {
         let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
         for n in [
             "index_media",
+            "find_moments",
             "inspect_keyframes",
             "solve_and_validate_edl",
             "render_timeline",
