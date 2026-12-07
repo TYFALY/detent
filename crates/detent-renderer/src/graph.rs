@@ -9,7 +9,9 @@
 
 use detent_core::ResolvedTimeline;
 use detent_core::camera::CameraPath;
-use detent_core::edl::{AudioMix, ColorGrade, InsertPlacement, LogoPlacement, is_video_insert};
+use detent_core::edl::{
+    AudioMix, ColorGrade, EmojiMotion, InsertPlacement, LogoPlacement, is_video_insert,
+};
 use detent_core::timeline::SfxKind;
 use std::ops::Range;
 
@@ -586,18 +588,55 @@ fn emoji_overlay(
     let fps = t.output.fps;
     let p = format!("clip((t-{s:.6})/{EMOJI_POP_S},0,1)");
     let k = format!("(0.3+0.7*(1+2.70158*pow({p}-1,3)+1.70158*pow({p}-1,2)))");
-    let canvas = ((pf * 1.12).ceil() as u32).div_ceil(2) * 2;
+    // Room to rock without clipping the corners.
+    let room = if c.emoji_motion == EmojiMotion::Wiggle {
+        1.3
+    } else {
+        1.12
+    };
+    let canvas = ((pf * room).ceil() as u32).div_ceil(2) * 2;
     let out_st = (en - CARD_OUT_S).max(s);
+    // Seconds since the sticker appeared.
+    let age = format!("(t-{s:.6})");
+    let rock = if c.emoji_motion == EmojiMotion::Wiggle {
+        // About 11 degrees each way at 2.5 Hz, dying down over ~1.5 s.
+        format!(
+            "rotate=a='0.2*sin(2*PI*2.5*{age})*exp(-1.2*{age})':c=none:ow={canvas}:oh={canvas},"
+        )
+    } else {
+        String::new()
+    };
+    let (x, y) = match c.emoji_motion {
+        EmojiMotion::Pop | EmojiMotion::Wiggle => ("(W-w)/2".to_owned(), format!("{cy:.0}-h/2")),
+        // Hops every ~0.4 s, each one lower (a third of the sticker at
+        // first), starting once the pop has landed.
+        EmojiMotion::Bounce => (
+            "(W-w)/2".to_owned(),
+            format!(
+                "{cy:.0}-h/2-{:.1}*abs(sin(PI*2.5*max({age}-{EMOJI_POP_S},0)))*exp(-1.8*max({age}-{EMOJI_POP_S},0))",
+                pf * 0.35
+            ),
+        ),
+        // Up by 60% of the sticker over its life, swaying 8% sideways.
+        EmojiMotion::Float => (
+            format!("(W-w)/2+{:.1}*sin(2*PI*0.8*{age})", pf * 0.08),
+            format!(
+                "{cy:.0}-h/2-{:.1}*clip({age}/{:.3},0,1)",
+                pf * 0.6,
+                (en - s).max(0.1)
+            ),
+        ),
+    };
     vec![
         format!(
             "[{input}:v:0]fps={}/{},setpts=PTS-STARTPTS+{s:.6}/TB,format=rgba,\
 scale=w='2*trunc({px}*{k}/2)':h='2*trunc({px}*{k}/2)':eval=frame,\
-pad=w={canvas}:h={canvas}:x=(ow-iw)/2:y=(oh-ih)/2:color=black@0:eval=frame,\
+pad=w={canvas}:h={canvas}:x=(ow-iw)/2:y=(oh-ih)/2:color=black@0:eval=frame,{rock}\
 fade=t=out:st={out_st:.3}:d={CARD_OUT_S}:alpha=1[emo{j}]",
             fps.num, fps.den
         ),
         format!(
-            "[{base}][emo{j}]overlay=x=(W-w)/2:y={cy:.0}-h/2:enable='between(t,{s:.3},{en:.3})':eof_action=pass[{out}]"
+            "[{base}][emo{j}]overlay=x='{x}':y='{y}':enable='between(t,{s:.3},{en:.3})':eof_action=pass[{out}]"
         ),
     ]
 }
@@ -1159,6 +1198,43 @@ mod tests {
         assert!(f.contains("[t0_0][t0_1][t0_2]vstack=inputs=3"), "{f}");
         assert_eq!(f.matches("color=white@0.9:t=fill").count(), 2, "{f}");
         assert!(t.needs_reframe());
+    }
+
+    #[test]
+    fn emoji_motion_changes_how_the_sticker_moves() {
+        let mut t = timeline();
+        t.captions = Some(
+            serde_json::from_value(serde_json::json!({
+                "style": "BoldPop",
+                "position": "Lower",
+                "blocks": [],
+                "emoji": [{ "emoji": "🔥", "file": "1f525", "word": "fire",
+                            "start_us": 1_000_000, "end_us": 2_500_000 }]
+            }))
+            .unwrap(),
+        );
+        let graph = |m: EmojiMotion, t: &mut ResolvedTimeline| {
+            t.captions.as_mut().unwrap().emoji_motion = m;
+            compile(t, Encoder::Libx264, Some("captions.ass")).filter
+        };
+        let f = graph(EmojiMotion::Pop, &mut t);
+        assert!(f.contains("[emo0]overlay=x='(W-w)/2':y='"), "{f}");
+        assert!(!f.contains("rotate=") && !f.contains("abs(sin("), "{f}");
+        let f = graph(EmojiMotion::Bounce, &mut t);
+        assert!(f.contains("abs(sin(PI*2.5*max((t-1.000000)-"), "{f}");
+        let f = graph(EmojiMotion::Wiggle, &mut t);
+        assert!(
+            f.contains("rotate=a='0.2*sin(2*PI*2.5*(t-1.000000))"),
+            "{f}"
+        );
+        assert!(f.contains(":c=none:"), "{f}");
+        let f = graph(EmojiMotion::Float, &mut t);
+        assert!(
+            f.contains("x='(W-w)/2+") && f.contains("*clip((t-1.000000)/1.500,0,1)"),
+            "{f}"
+        );
+        // Every style shows the sticker only for its moment.
+        assert!(f.contains("enable='between(t,1.000,2.500)'"), "{f}");
     }
 
     #[test]

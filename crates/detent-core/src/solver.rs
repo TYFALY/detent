@@ -926,6 +926,7 @@ impl EdlSolver {
             ResolvedCaptions {
                 font: spec.font.clone(),
                 highlight_color: spec.highlight_color,
+                emoji_motion: spec.emoji_motion,
                 style: spec.style,
                 position: if on_divider {
                     CaptionPosition::Center

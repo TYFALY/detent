@@ -100,6 +100,7 @@ Brand: if the user has a channel look, save it once with brand_kit(name, kit) (c
 `font`, `highlight_color`, emoji, brand `word_colors`, logo, sound, grade, audio_mix) and pass \
 `brand: name` to solve_and_validate_edl and make_shorts; brand_kit() lists saved kits.
 More craft: `captions.emoji: true` pops a matching emoji on key words (override with `emoji_words`; \
+`captions.emoji_motion`: Pop, Bounce, Wiggle or Float; \
 `sound.emoji_sfx: Pop` adds a pop, `sound.keyword_sfx: Ding` dings on `word_colors` words). \
 `output.audio_mix: VoiceClean` removes steady noise (hiss, hum, fans) at the level measured in the \
 footage; `VoiceStudio` also removes changing noise (keyboards, traffic) with a neural denoiser and \

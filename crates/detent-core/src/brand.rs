@@ -128,6 +128,9 @@ impl BrandKit {
                         c.grouping = k.grouping;
                     }
                     c.emoji |= k.emoji;
+                    if c.emoji_motion == d.emoji_motion {
+                        c.emoji_motion = k.emoji_motion;
+                    }
                     if c.font.is_none() {
                         c.font.clone_from(&k.font);
                     }
@@ -200,6 +203,7 @@ impl BrandKit {
             c.position = k.position;
             c.grouping = k.grouping;
             c.emoji |= k.emoji;
+            c.emoji_motion = k.emoji_motion;
             if k.font.is_some() {
                 c.font.clone_from(&k.font);
             }
@@ -252,7 +256,7 @@ mod tests {
 
     const KIT: &str = r#"{
         "description": "Acme Shorts",
-        "captions": { "style": "WordBounce", "emoji": true, "font": "Montserrat ExtraBold", "highlight_color": "Orange" },
+        "captions": { "style": "WordBounce", "emoji": true, "emoji_motion": "Bounce", "font": "Montserrat ExtraBold", "highlight_color": "Orange" },
         "word_colors": [{ "word": "Acme", "color": "Blue" }],
         "logo": { "path": "acme.png", "placement": "TopRight" },
         "sound": { "cut_sfx": "Click" },
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!(e.word_colors[0].color, AccentColor::Red);
         // Left at the default: the kit's.
         assert!(c.emoji);
+        assert_eq!(c.emoji_motion, crate::edl::EmojiMotion::Bounce);
         assert_eq!(c.font.as_deref(), Some("Montserrat ExtraBold"));
         assert_eq!(c.highlight_color, Some(AccentColor::Orange));
         assert_eq!(e.output.grade, ColorGrade::MobilePop);

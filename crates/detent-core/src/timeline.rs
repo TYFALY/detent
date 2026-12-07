@@ -163,6 +163,9 @@ pub struct ResolvedCaptions {
     /// Emoji stickers above the captions, in order, non-overlapping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emoji: Vec<crate::emoji::ResolvedEmoji>,
+    /// How the emoji move.
+    #[serde(default)]
+    pub emoji_motion: crate::edl::EmojiMotion,
 }
 
 /// A section label on the output timeline.

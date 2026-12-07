@@ -696,6 +696,20 @@ pub enum CaptionPosition {
     Upper,
 }
 
+/// Animation of caption emoji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
+pub enum EmojiMotion {
+    /// Scale in from 30% with a little overshoot, then fade out.
+    #[default]
+    Pop,
+    /// `Pop`, then hop a few times, each hop lower.
+    Bounce,
+    /// `Pop`, then rock left and right, settling.
+    Wiggle,
+    /// `Pop`, then drift upward while swaying gently.
+    Float,
+}
+
 /// Syntactic grouping rules for caption blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -744,6 +758,12 @@ pub struct CaptionSpec {
     /// `emoji_words`.
     #[serde(default)]
     pub emoji: bool,
+    /// How the emoji move: `Pop` (default: scale in with a little
+    /// overshoot), `Bounce` (pop, then two or three settling hops),
+    /// `Wiggle` (pop, then rock side to side) or `Float` (pop, then drift
+    /// upward while swaying).
+    #[serde(default)]
+    pub emoji_motion: EmojiMotion,
     /// Font family for the captions, headline, chapters and texts, e.g. a
     /// brand font such as "Montserrat ExtraBold". It must be installed on
     /// the machine that renders; libass falls back to a similar font
