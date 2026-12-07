@@ -732,7 +732,33 @@ impl EdlSolver {
                             .into(),
                     );
                 }
-                if camera.subject_inset && preset == MotionPreset::SmoothTrackSubject {
+                if preset == MotionPreset::SpeakerFollow {
+                    if camera.speaker_shots == 0 {
+                        rep.diag(
+                            Level::Info,
+                            "speaker_follow_single_subject",
+                            Some(i),
+                            "SpeakerFollow found no scan with two or more faces in this clip; it tracks the main subject instead".into(),
+                        );
+                    } else {
+                        rep.diag(
+                            Level::Info,
+                            "speaker_cuts",
+                            Some(i),
+                            format!(
+                                "SpeakerFollow shows {} speaker shot(s) in this clip ({} cut(s) between speakers)",
+                                camera.speaker_shots,
+                                camera.speaker_shots - 1
+                            ),
+                        );
+                    }
+                }
+                if camera.subject_inset
+                    && matches!(
+                        preset,
+                        MotionPreset::SmoothTrackSubject | MotionPreset::SpeakerFollow
+                    )
+                {
                     rep.diag(
                         Level::Warning,
                         "subject_is_inset",
@@ -743,7 +769,11 @@ impl EdlSolver {
                         ),
                     );
                 }
-                if preset == MotionPreset::SmoothTrackSubject && index.visual.subjects.is_empty() {
+                if matches!(
+                    preset,
+                    MotionPreset::SmoothTrackSubject | MotionPreset::SpeakerFollow
+                ) && index.visual.subjects.is_empty()
+                {
                     rep.diag(
                         Level::Info,
                         "track_no_subjects",

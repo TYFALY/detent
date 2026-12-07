@@ -259,6 +259,11 @@ pub enum MotionPreset {
     SmoothTrackSubject,
     /// Slow continuous push-in across the clip.
     SlowCreep,
+    /// Podcasts and interviews with two or more people in one wide shot:
+    /// the crop cuts to whoever is talking (mouth movement per face), holds
+    /// each speaker at least 1.5 s and stays put through pauses. Falls back
+    /// to `SmoothTrackSubject` when only one person is in shot.
+    SpeakerFollow,
 }
 
 /// Strength of a motion preset.

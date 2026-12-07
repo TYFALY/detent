@@ -52,6 +52,96 @@ pub struct CameraPath {
     /// (e.g. a facecam over screen content), so it was not tracked.
     #[serde(default)]
     pub subject_inset: bool,
+    /// `SpeakerFollow`: speakers shown (first framing plus each cut to
+    /// another speaker); 0 when there was no multi-person data.
+    #[serde(default)]
+    pub speaker_shots: u32,
+}
+
+/// A talking face must be seen in this many consecutive scans before the
+/// camera cuts to it (a cough or a nod is not a turn).
+pub const SPEAKER_CONFIRM_SCANS: usize = 2;
+/// Each speaker stays on screen at least this long (ms): faster cutting
+/// reads as nervous.
+pub const SPEAKER_MIN_SHOT_MS: u64 = 1_500;
+/// Two face centres closer than this (fraction of the frame) are the same
+/// person between scans.
+const SAME_FACE: f64 = 0.08;
+
+/// Who to show, as `(from_ms, centre)` shots in time order, for
+/// `[start_ms, end_ms)`. Up to 3 s before `start_ms` is read to know who is
+/// already talking when the clip begins. Empty when no scan in range saw two
+/// or more faces.
+pub fn speaker_shots(
+    scans: &[crate::index::FaceScan],
+    start_ms: u64,
+    end_ms: u64,
+) -> Vec<(u64, (f64, f64))> {
+    let lo = scans.partition_point(|s| s.t_ms + 3_000 < start_ms);
+    let hi = scans.partition_point(|s| s.t_ms < end_ms);
+    let window = &scans[lo..hi];
+    if !window.iter().any(|s| s.t_ms >= start_ms) {
+        return Vec::new();
+    }
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let biggest = |faces: &mut dyn Iterator<Item = &crate::index::ScanFace>| {
+        faces
+            .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+            .map(crate::index::ScanFace::center)
+    };
+    // Every switch, in time order, the first one being the initial framing.
+    let mut events: Vec<(u64, (f64, f64))> = Vec::new();
+    // (centre, first talking scan time, consecutive scans)
+    let mut candidate: Option<((f64, f64), u64, usize)> = None;
+    for s in window {
+        let Some(&(since, cur)) = events.last() else {
+            // First framing: whoever talks, else the biggest face.
+            let pick = biggest(&mut s.faces.iter().filter(|f| f.talking))
+                .or_else(|| biggest(&mut s.faces.iter()));
+            if let Some(c) = pick {
+                events.push((s.t_ms, c));
+            }
+            continue;
+        };
+        if s.faces
+            .iter()
+            .any(|f| f.talking && dist(f.center(), cur) < SAME_FACE)
+        {
+            // The person on screen is still talking.
+            candidate = None;
+            continue;
+        }
+        // Silence or a pause keeps the current speaker.
+        let Some(c) = biggest(&mut s.faces.iter().filter(|f| f.talking)) else {
+            continue;
+        };
+        candidate = match candidate {
+            Some((p, first, n)) if dist(p, c) < SAME_FACE => Some((c, first, n + 1)),
+            _ => Some((c, s.t_ms, 1)),
+        };
+        if let Some((c, first, n)) = candidate
+            && n >= SPEAKER_CONFIRM_SCANS
+        {
+            // Cut where the new speaker started, but never sooner than the
+            // minimum shot length after the previous cut.
+            let at = first.max(since + SPEAKER_MIN_SHOT_MS);
+            if at <= s.t_ms {
+                events.push((at, c));
+                candidate = None;
+            }
+        }
+    }
+    // The clip opens on whoever held the floor at `start_ms`.
+    let open = events.partition_point(|e| e.0 <= start_ms);
+    let first = open.saturating_sub(1);
+    let mut out: Vec<(u64, (f64, f64))> = Vec::new();
+    for (k, &(t, c)) in events.iter().enumerate().skip(first) {
+        let t = if k == first { start_ms } else { t };
+        if out.last().is_none_or(|l| dist(l.1, c) >= SAME_FACE) {
+            out.push((t, c));
+        }
+    }
+    out
 }
 
 impl CameraPath {
@@ -150,6 +240,12 @@ impl CameraParams {
                 creep_zoom: 1.0 + 0.08 * k,
                 ..base
             },
+            // Without speaker data it behaves like SmoothTrackSubject.
+            MotionPreset::SpeakerFollow => Self {
+                track_settle_s: Some(1.6 / k),
+                base_zoom: 1.0 + 0.04 * k,
+                ..base
+            },
         }
     }
 }
@@ -234,7 +330,10 @@ pub fn solve_segment(seg: &SegmentCamera<'_>) -> CameraPath {
         .iter()
         .filter(|b| (b.t_ms as f64) >= seg_start_ms && (b.t_ms as f64) < seg_end_ms)
         .collect();
-    let subject_inset = crate::index::looks_like_inset(&in_segment);
+    let subject_inset = crate::index::looks_like_inset(&in_segment)
+        && !seg
+            .index
+            .multi_person(seg_start_ms.max(0.0) as u64, seg_end_ms.max(0.0) as u64 + 1);
 
     // Centre targets.
     let center_at = |k: usize| {
@@ -245,11 +344,32 @@ pub fn solve_segment(seg: &SegmentCamera<'_>) -> CameraPath {
         };
         fr.clamp_center(cx, cy)
     };
-    let (cx_t, cy_t): (Vec<f64>, Vec<f64>) = match p.track_settle_s {
-        Some(_) => (0..n).map(center_at).unzip(),
-        None => {
-            let c = center_at(0);
-            (vec![c.0; n], vec![c.1; n])
+    // SpeakerFollow with two or more faces: a step function of who talks.
+    let shots = if seg.preset == MotionPreset::SpeakerFollow && !subject_inset {
+        speaker_shots(
+            &seg.index.visual.speakers,
+            seg_start_ms.max(0.0) as u64,
+            seg_end_ms.max(0.0) as u64,
+        )
+    } else {
+        Vec::new()
+    };
+    let (cx_t, cy_t): (Vec<f64>, Vec<f64>) = if !shots.is_empty() {
+        (0..n)
+            .map(|k| {
+                let t = t_ms(k);
+                let i = shots.partition_point(|s| s.0 as f64 <= t).max(1) - 1;
+                let (cx, cy) = shots[i].1;
+                fr.clamp_center(cx, cy)
+            })
+            .unzip()
+    } else {
+        match p.track_settle_s {
+            Some(_) => (0..n).map(center_at).unzip(),
+            None => {
+                let c = center_at(0);
+                (vec![c.0; n], vec![c.1; n])
+            }
         }
     };
 
@@ -323,13 +443,19 @@ pub fn solve_segment(seg: &SegmentCamera<'_>) -> CameraPath {
                 p.base_zoom + (p.creep_zoom - p.base_zoom) * u
             })
             .collect(),
-        MotionPreset::None | MotionPreset::SmoothTrackSubject => vec![p.base_zoom; n],
+        MotionPreset::None | MotionPreset::SmoothTrackSubject | MotionPreset::SpeakerFollow => {
+            vec![p.base_zoom; n]
+        }
     };
 
     let track = CriticalSpring::with_settle_time(p.track_settle_s.unwrap_or(1.0));
     let zoom = CriticalSpring::with_settle_time(p.zoom_settle_s);
-    let cx = track.simulate(&cx_t, dt);
-    let cy = track.simulate(&cy_t, dt);
+    // Speaker changes are cuts, not pans: the targets are used as they are.
+    let (cx, cy) = if shots.is_empty() {
+        (track.simulate(&cx_t, dt), track.simulate(&cy_t, dt))
+    } else {
+        (cx_t.clone(), cy_t.clone())
+    };
     let z = zoom.simulate(&z_t, dt);
 
     let frames: Vec<CropKeyframe> = (0..n)
@@ -351,6 +477,7 @@ pub fn solve_segment(seg: &SegmentCamera<'_>) -> CameraPath {
         solved_frames: n as u32,
         punch_ins,
         subject_inset,
+        speaker_shots: shots.len() as u32,
     }
 }
 
@@ -595,6 +722,136 @@ mod tests {
         assert_eq!(path.punch_ins, 2, "{path:?}");
     }
 
+    /// Two people, left (0.25) and right (0.75); `talk(t)` says who talks.
+    fn podcast(
+        scans_to_ms: u64,
+        talk: impl Fn(u64) -> (bool, bool),
+    ) -> Vec<crate::index::FaceScan> {
+        (0..scans_to_ms / 200)
+            .map(|k| {
+                let t = k * 200;
+                let (l, r) = talk(t);
+                let face = |cx: f32, talking| crate::index::ScanFace {
+                    x: cx - 0.06,
+                    y: 0.3,
+                    w: 0.12,
+                    h: 0.22,
+                    talking,
+                };
+                crate::index::FaceScan {
+                    t_ms: t,
+                    faces: vec![face(0.25, l), face(0.75, r)],
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn speaker_shots_cut_to_whoever_talks() {
+        // Left talks until 5 s (mouth moves on alternate scans, as real
+        // mouths do), then right.
+        let scans = podcast(12_000, |t| {
+            let on = (t / 200) % 3 != 2;
+            if t < 5_000 { (on, false) } else { (false, on) }
+        });
+        let shots = speaker_shots(&scans, 1_000, 11_000);
+        assert_eq!(shots.len(), 2, "{shots:?}");
+        assert_eq!(shots[0].0, 1_000);
+        assert!((shots[0].1.0 - 0.25).abs() < 1e-6);
+        assert!((shots[1].1.0 - 0.75).abs() < 1e-6);
+        // The cut lands where the right speaker started, not when confirmed.
+        assert!(shots[1].0.abs_diff(5_000) <= 200, "{shots:?}");
+        // A clip that starts later opens on the right speaker.
+        let late = speaker_shots(&scans, 7_000, 11_000);
+        assert_eq!(late.len(), 1);
+        assert!((late[0].1.0 - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speaker_shots_ignore_blips_and_hold_each_shot() {
+        // Right speaker talks; left says one-scan "mm-hm"s every 2 s.
+        let scans = podcast(10_000, |t| ((t % 2_000) == 1_000, t % 2_000 != 1_000));
+        let shots = speaker_shots(&scans, 0, 10_000);
+        assert_eq!(
+            shots.len(),
+            1,
+            "a single-scan blip is not a turn: {shots:?}"
+        );
+        // Rapid alternation every 400 ms: cuts are at least 1.5 s apart.
+        let scans = podcast(10_000, |t| {
+            let left = (t / 400) % 2 == 0;
+            (left, !left)
+        });
+        let shots = speaker_shots(&scans, 0, 10_000);
+        for w in shots.windows(2) {
+            assert!(w[1].0 - w[0].0 >= SPEAKER_MIN_SHOT_MS, "{shots:?}");
+        }
+        // Nobody in range with two faces: nothing to follow.
+        assert!(speaker_shots(&[], 0, 10_000).is_empty());
+        assert!(speaker_shots(&podcast(2_000, |_| (true, false)), 5_000, 9_000).is_empty());
+    }
+
+    #[test]
+    fn speaker_follow_camera_cuts_between_faces() {
+        let mut idx = index_with(vec![subject(0, 0.5)], vec![]);
+        idx.visual.speakers = podcast(12_000, |t| {
+            let on = (t / 200) % 3 != 2;
+            if t < 5_000 { (on, false) } else { (false, on) }
+        });
+        // 10 s at 30 fps from t = 0.
+        let path = solve_segment(&seg(&idx, MotionPreset::SpeakerFollow, 300));
+        assert_eq!(path.speaker_shots, 2, "{path:?}");
+        let first = path.sample(0).unwrap();
+        let last = path.sample(9_900_000).unwrap();
+        let cx = |k: CropKeyframe| (k.x + k.w / 2.0) / 1920.0;
+        assert!(cx(first) < 0.4, "opens on the left speaker: {first:?}");
+        assert!(cx(last) > 0.6, "ends on the right speaker: {last:?}");
+        // A cut, not a pan: one frame after the switch it is already there.
+        let at = (5_000.0_f64 / 1000.0 * 30.0).ceil() as i64 + 2;
+        let after = path.sample(at * 1_000_000 / 30).unwrap();
+        assert!(cx(after) > 0.6, "{after:?}");
+        // Without multi-person data it tracks the subject like
+        // SmoothTrackSubject.
+        idx.visual.speakers.clear();
+        let path = solve_segment(&seg(&idx, MotionPreset::SpeakerFollow, 300));
+        assert_eq!(path.speaker_shots, 0);
+    }
+
+    #[test]
+    fn a_two_person_wide_shot_is_not_a_facecam_inset() {
+        // Regression (two-person podcast through the real detector): faces
+        // ~6.7% wide, still, left of centre looked like a facecam inset, so
+        // tracking and SpeakerFollow were switched off and the digest
+        // suggested FitBlur.
+        let left = |t_ms| SubjectBox {
+            t_ms,
+            x: 0.19,
+            y: 0.22,
+            w: 0.067,
+            h: 0.16,
+            confidence: 0.95,
+            source: SubjectSource::Face,
+        };
+        let mut idx = index_with((0..50).map(|k| left(k * 200)).collect(), vec![]);
+        let solo = solve_segment(&seg(&idx, MotionPreset::SpeakerFollow, 300));
+        assert!(
+            solo.subject_inset,
+            "one small still face near the edge is an inset"
+        );
+        assert_eq!(
+            idx.framing_hint(),
+            Some(crate::index::FramingHint::PipFacecam)
+        );
+        idx.visual.speakers = podcast(10_000, |t| (t < 5_000, t >= 5_000));
+        let pod = solve_segment(&seg(&idx, MotionPreset::SpeakerFollow, 300));
+        assert!(!pod.subject_inset);
+        assert_eq!(pod.speaker_shots, 2);
+        assert_eq!(
+            idx.framing_hint(),
+            Some(crate::index::FramingHint::FullFrameSubject)
+        );
+    }
+
     #[test]
     fn requested_punch_in_falls_back_to_the_clips_strongest_peak() {
         // Regression: a clip whose peaks were all below the file's top 15%
@@ -661,18 +918,25 @@ mod tests {
         fn windows_are_bounded_and_aspect_correct(
             xs in prop::collection::vec(-0.5f32..1.5, 1..12),
             peak_ms in prop::collection::vec(0u64..6_000, 0..8),
-            preset_ix in 0usize..4,
+            preset_ix in 0usize..5,
+            talk_flip_ms in 300u64..4_000,
             src_w in 320u32..4000,
             src_h in 240u32..4000,
             aspect_ix in 0usize..3,
         ) {
             let preset = [MotionPreset::None, MotionPreset::SpringPunchIn,
-                MotionPreset::SmoothTrackSubject, MotionPreset::SlowCreep][preset_ix];
+                MotionPreset::SmoothTrackSubject, MotionPreset::SlowCreep,
+                MotionPreset::SpeakerFollow][preset_ix];
             let aspect = [9.0 / 16.0, 1.0, 16.0 / 9.0][aspect_ix];
             let subjects = xs.iter().enumerate()
                 .map(|(i, &x)| subject(i as u64 * 500, x)).collect();
             let peaks = peak_ms.iter().map(|&t| ExcitementPeak { t_ms: t, score: 2.0 }).collect();
-            let idx = index_with(subjects, peaks);
+            let mut idx = index_with(subjects, peaks);
+            // Two people near the edges of the frame, taking turns.
+            idx.visual.speakers = podcast(8_000, |t| {
+                let left = (t / talk_flip_ms) % 2 == 0;
+                (left, !left)
+            });
             let framing = Framing { src_w: f64::from(src_w), src_h: f64::from(src_h), aspect };
             let s = SegmentCamera { framing, ..seg(&idx, preset, 180) };
             let path = solve_segment(&s);
@@ -706,6 +970,7 @@ mod tests {
                 solved_frames: frames.len() as u32,
                 punch_ins: 0,
                 subject_inset: false,
+                speaker_shots: 0,
             };
             for f in &frames {
                 let s = path.sample(f.t_us).unwrap();

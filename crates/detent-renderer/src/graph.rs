@@ -753,6 +753,7 @@ mod tests {
     fn path(keys: Vec<CropKeyframe>) -> CameraPath {
         CameraPath {
             preset: MotionPreset::SmoothTrackSubject,
+            speaker_shots: 0,
             keyframes: keys,
             solved_frames: 30,
             punch_ins: 0,

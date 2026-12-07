@@ -35,6 +35,13 @@ pub trait SubjectDetector: Send {
     fn lips_still_ms(&mut self) -> Option<Vec<(u64, u64)>> {
         None
     }
+
+    /// After the last frame: scans that saw two or more faces, with each
+    /// face's box and whether its mouth moved. Empty for detectors that do
+    /// not look at faces.
+    fn speaker_scans(&mut self) -> Vec<detent_core::index::FaceScan> {
+        Vec::new()
+    }
 }
 
 /// Grid columns used for blob segmentation (rows follow the aspect ratio).

@@ -106,6 +106,7 @@ struct VideoOut {
     luma_per_s: Vec<f32>,
     faceless_ms: Option<Vec<(u64, u64)>>,
     lips_still_ms: Option<Vec<(u64, u64)>>,
+    speakers: Vec<detent_core::index::FaceScan>,
     shots: Vec<ShotBoundary>,
     subjects: Vec<SubjectBox>,
     sheet: Option<ContactSheet>,
@@ -202,6 +203,7 @@ where
             src.close()?;
             let faceless_ms = detector.faceless_ms();
             let lips_still_ms = detector.lips_still_ms();
+            let speakers = detector.speaker_scans();
             let sheet = match (sheet, &opts.contact_sheet_path) {
                 (Some(b), Some(p)) => Some(b.finish(p)?),
                 _ => None,
@@ -212,6 +214,7 @@ where
                 luma_per_s,
                 faceless_ms,
                 lips_still_ms,
+                speakers,
                 shots: shots.finish(fps),
                 subjects,
                 sheet,
@@ -241,6 +244,7 @@ where
                 luma_per_s: v.luma_per_s,
                 faceless_ms: v.faceless_ms,
                 lips_still_ms: v.lips_still_ms,
+                speakers: v.speakers,
             },
             v.frames,
         ),

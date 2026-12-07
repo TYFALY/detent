@@ -98,4 +98,8 @@ impl SubjectDetector for OnnxFaceDetector {
     fn lips_still_ms(&mut self) -> Option<Vec<(u64, u64)>> {
         self.tracker.lips_still_ms()
     }
+
+    fn speaker_scans(&mut self) -> Vec<detent_core::index::FaceScan> {
+        self.tracker.speaker_scans()
+    }
 }

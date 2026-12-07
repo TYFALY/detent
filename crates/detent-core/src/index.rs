@@ -240,6 +240,45 @@ pub struct VisualTelemetry {
     /// detector ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lips_still_ms: Option<Vec<(u64, u64)>>,
+    /// Face-detector scans that saw two or more faces, with each face's box
+    /// and whether its mouth was moving: who is talking, for `SpeakerFollow`.
+    /// Empty for single-person footage and indexes made before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speakers: Vec<FaceScan>,
+}
+
+/// One face in a multi-person scan.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFace {
+    /// Left edge in `[0, 1]`.
+    pub x: f32,
+    /// Top edge in `[0, 1]`.
+    pub y: f32,
+    /// Width in `[0, 1]`.
+    pub w: f32,
+    /// Height in `[0, 1]`.
+    pub h: f32,
+    /// The mouth visibly moved since the previous scan.
+    pub talking: bool,
+}
+
+impl ScanFace {
+    /// Box centre in normalised coordinates.
+    pub fn center(&self) -> (f64, f64) {
+        (
+            f64::from(self.x) + f64::from(self.w) / 2.0,
+            f64::from(self.y) + f64::from(self.h) / 2.0,
+        )
+    }
+}
+
+/// A face-detector scan that saw two or more faces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FaceScan {
+    /// Scan time (ms).
+    pub t_ms: u64,
+    /// Every face seen.
+    pub faces: Vec<ScanFace>,
 }
 
 /// A frozen-picture stretch: `[start_ms, end_ms)` repeats the frame before
@@ -422,11 +461,36 @@ impl MediaIndex {
             return None;
         }
         let boxes: Vec<&SubjectBox> = s.iter().collect();
-        Some(if looks_like_inset(&boxes) {
-            FramingHint::PipFacecam
-        } else {
-            FramingHint::FullFrameSubject
-        })
+        let all = (0, self.source.duration_ms.saturating_add(1));
+        Some(
+            if looks_like_inset(&boxes) && !self.multi_person(all.0, all.1) {
+                FramingHint::PipFacecam
+            } else {
+                FramingHint::FullFrameSubject
+            },
+        )
+    }
+
+    /// True when most face scans in `[start_ms, end_ms)` saw two or more
+    /// people. A facecam inset is one face over content, so a multi-person
+    /// shot is a scene to frame, however small and still its faces are (a
+    /// two-person podcast wide shot has faces about 7% of the width, parked
+    /// left and right of centre).
+    pub fn multi_person(&self, start_ms: u64, end_ms: u64) -> bool {
+        let in_range = |t: u64| t >= start_ms && t < end_ms;
+        let multi = self
+            .visual
+            .speakers
+            .iter()
+            .filter(|s| in_range(s.t_ms))
+            .count();
+        let faces = self
+            .visual
+            .subjects
+            .iter()
+            .filter(|b| b.source != SubjectSource::Saliency && in_range(b.t_ms))
+            .count();
+        multi >= 3 && multi * 2 >= faces
     }
 
     /// True when `range` lies entirely inside a single detected pause.

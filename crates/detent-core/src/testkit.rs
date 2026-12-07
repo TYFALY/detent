@@ -8,9 +8,9 @@ use crate::edl::{
     SemanticEdl, TightenSpec, TransitionKind, VideoTransition, VideoTransitionKind,
 };
 use crate::index::{
-    AudioStreamInfo, AudioTelemetry, ExcitementPeak, INDEX_VERSION, MediaIndex, PauseKind,
-    ShotBoundary, SilenceInterval, SourceInfo, SubjectBox, SubjectSource, VideoStreamInfo,
-    VisualTelemetry, WordToken,
+    AudioStreamInfo, AudioTelemetry, ExcitementPeak, FaceScan, INDEX_VERSION, MediaIndex,
+    PauseKind, ScanFace, ShotBoundary, SilenceInterval, SourceInfo, SubjectBox, SubjectSource,
+    VideoStreamInfo, VisualTelemetry, WordToken,
 };
 use crate::time::FrameRate;
 
@@ -184,6 +184,24 @@ pub fn synthetic_index(duration_ms: u64, seed: u32) -> MediaIndex {
             luma_per_s: Vec::new(),
             faceless_ms: None,
             lips_still_ms: None,
+            // Two people taking turns roughly every 3 s.
+            speakers: (0..duration_ms / 200)
+                .map(|k| {
+                    let t = k * 200;
+                    let left = (t / 3_100) % 2 == 0;
+                    let face = |cx: f32, talking: bool| ScanFace {
+                        x: cx - 0.06,
+                        y: 0.3,
+                        w: 0.12,
+                        h: 0.22,
+                        talking: talking && k % 3 != 2,
+                    };
+                    FaceScan {
+                        t_ms: t,
+                        faces: vec![face(0.3, left), face(0.7, !left)],
+                    }
+                })
+                .collect(),
         },
     }
 }
@@ -198,6 +216,7 @@ pub fn synthetic_edl(index: &MediaIndex, clips: usize, seed: u32) -> SemanticEdl
         MotionPreset::SmoothTrackSubject,
         MotionPreset::SlowCreep,
         MotionPreset::None,
+        MotionPreset::SpeakerFollow,
     ];
     let kinds = [
         TransitionKind::AutoJCut,

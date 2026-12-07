@@ -14,7 +14,7 @@
 //!   subject is kept unless another face is clearly more prominent, so the
 //!   camera does not hop between faces in a crowd.
 
-use detent_core::index::{SubjectBox, SubjectSource};
+use detent_core::index::{FaceScan, ScanFace, SubjectBox, SubjectSource};
 use image::{Rgb, RgbImage, imageops};
 
 use crate::error::Result;
@@ -332,6 +332,8 @@ pub struct FaceTracker {
     open_faceless: Option<(u64, u64)>,
     /// Per scan: time and whether any visible mouth moved.
     scans: Vec<(u64, bool)>,
+    /// Scans with two or more faces, each with its own talking flag.
+    speakers: Vec<FaceScan>,
     prev_gray: Option<Gray>,
 }
 
@@ -360,6 +362,7 @@ impl FaceTracker {
             faceless: Vec::new(),
             open_faceless: None,
             scans: Vec::new(),
+            speakers: Vec::new(),
             prev_gray: None,
         }
     }
@@ -387,15 +390,35 @@ impl SubjectDetector for FaceTracker {
         // A frame identical to the last scan is a frozen picture (lag):
         // still mouths there say nothing about who is talking.
         let frozen = self.prev_gray.as_ref().is_some_and(|p| p.px == gray.px);
-        let talking = frozen
-            || faces.iter().any(|f| {
-                mouth_moving(
-                    self.prev_gray
-                        .as_ref()
-                        .and_then(|p| mouth_activity(p, &gray, f)),
-                )
-            });
+        let activity: Vec<Option<(f32, f32)>> = faces
+            .iter()
+            .map(|f| {
+                self.prev_gray
+                    .as_ref()
+                    .and_then(|p| mouth_activity(p, &gray, f))
+            })
+            .collect();
+        let talking = frozen || activity.iter().any(|a| mouth_moving(*a));
         self.scans.push((t_ms, talking));
+        // Who is talking, when several people are in shot. Unlike the J/L
+        // safety check above, a face too small to judge counts as silent
+        // here: only a mouth seen moving can win the camera.
+        if faces.len() >= 2 && !frozen && self.prev_gray.is_some() {
+            self.speakers.push(FaceScan {
+                t_ms,
+                faces: faces
+                    .iter()
+                    .zip(&activity)
+                    .map(|(f, a)| ScanFace {
+                        x: f.x,
+                        y: f.y,
+                        w: f.w,
+                        h: f.h,
+                        talking: a.is_some() && mouth_moving(*a),
+                    })
+                    .collect(),
+            });
+        }
         self.prev_gray = Some(gray);
         // Face-free stretches run from the first to the last scan that saw
         // no face; between a face and an empty scan nothing is assumed.
@@ -442,6 +465,10 @@ impl SubjectDetector for FaceTracker {
 
     fn lips_still_ms(&mut self) -> Option<Vec<(u64, u64)>> {
         Some(still_runs(&self.scans, TALK_HOLD_MS))
+    }
+
+    fn speaker_scans(&mut self) -> Vec<FaceScan> {
+        std::mem::take(&mut self.speakers)
     }
 
     fn faceless_ms(&mut self) -> Option<Vec<(u64, u64)>> {
@@ -612,6 +639,69 @@ mod tests {
             }
         }
         img
+    }
+
+    /// Two faces (left at x 40, right at x 210); `left_talks` picks whose
+    /// mouth changes on odd `k`.
+    fn two_faces(k: u64, left_talks: bool) -> RgbFrame {
+        let mut img = RgbImage::from_pixel(320, 180, Rgb([90, 90, 90]));
+        for (x0, talks) in [(40_u32, left_talks), (210, !left_talks)] {
+            for y in 40..100 {
+                for x in x0..x0 + 50 {
+                    let px = if y >= 80 {
+                        if talks && k % 2 == 1 { 20 } else { 200 }
+                    } else if (52..58).contains(&y) && (x % 20) < 6 {
+                        30
+                    } else {
+                        200
+                    };
+                    img.put_pixel(x, y, Rgb([px, px, px]));
+                }
+            }
+        }
+        RgbFrame {
+            width: 320,
+            height: 180,
+            data: img.into_raw(),
+        }
+    }
+
+    struct TwoFaces;
+
+    impl FaceBackend for TwoFaces {
+        fn detect(&mut self, _: &RgbImage) -> Result<Vec<Face>> {
+            let f = |x: f32| Face {
+                x: x / 320.0,
+                y: 40.0 / 180.0,
+                w: 50.0 / 320.0,
+                h: 60.0 / 180.0,
+                score: 0.9,
+            };
+            Ok(vec![f(40.0), f(210.0)])
+        }
+    }
+
+    #[test]
+    fn speaker_scans_say_which_face_talks() {
+        let mut t = FaceTracker::new(Box::new(TwoFaces), 200, SubjectSource::Face);
+        for k in 0..20_u64 {
+            t.observe(&two_faces(k, k < 10), k * 200).unwrap();
+        }
+        let scans = t.speaker_scans();
+        // The first scan has nothing to compare against.
+        assert_eq!(scans.len(), 19);
+        let talking = |s: &FaceScan| (s.faces[0].talking, s.faces[1].talking);
+        for s in &scans {
+            let k = s.t_ms / 200;
+            // A mouth changes between every pair of scans while its owner
+            // talks (k = 1..9 compare against a different mouth shape).
+            if (2..10).contains(&k) {
+                assert_eq!(talking(s), (true, false), "scan {k}");
+            } else if k >= 12 {
+                assert_eq!(talking(s), (false, true), "scan {k}");
+            }
+        }
+        assert!(t.speaker_scans().is_empty(), "taken once");
     }
 
     #[test]

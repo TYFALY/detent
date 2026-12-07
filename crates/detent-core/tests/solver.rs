@@ -991,6 +991,7 @@ fn arb_scenario() -> impl Strategy<Value = Scenario> {
                     MotionPreset::SpringPunchIn,
                     MotionPreset::SmoothTrackSubject,
                     MotionPreset::SlowCreep,
+                    MotionPreset::SpeakerFollow,
                 ]),
             ),
             0..8,
