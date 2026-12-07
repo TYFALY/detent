@@ -34,6 +34,10 @@ pub enum RenderError {
     #[error("invalid timeline: {}", .0.join("; "))]
     InvalidTimeline(Vec<String>),
 
+    /// An emoji sticker could not be drawn.
+    #[error("emoji sticker {0}")]
+    Emoji(String),
+
     /// No usable H.264 encoder was found.
     #[error("no usable H.264 encoder (tried: {0})")]
     NoEncoder(String),

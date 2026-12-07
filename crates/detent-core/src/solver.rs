@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::camera::{Framing, SegmentCamera, solve_segment};
 use crate::captions::{TimedWord, chunk};
 use crate::edl::{
-    CutSfx, Exposure, MIN_CLIP_MS, MotionPreset, OutputLayout, PopSfx, SemanticEdl, TransitionKind,
+    CutSfx, Exposure, MIN_CLIP_MS, MotionPreset, OutputLayout, SemanticEdl, TransitionKind,
     VideoTransitionKind,
 };
 use crate::error::{CoreError, Result, ValidationIssue};
@@ -669,7 +669,7 @@ impl EdlSolver {
         // FitBlur shows the whole source frame (source aspect) full-width over
         // a blurred fill; the camera then works on source-aspect windows.
         let layout = match edl.output.layout {
-            OutputLayout::Crop => Layout::Crop,
+            OutputLayout::Crop | OutputLayout::SplitStack => Layout::Crop,
             OutputLayout::FitBlur => Layout::FitBlur {
                 fg_width: out_w,
                 fg_height: even(f64::from(out_w) * src_h / src_w).min(out_h),
@@ -811,7 +811,27 @@ impl EdlSolver {
                 camera,
                 speed: speed_of(i),
                 gamma,
+                split: if edl.output.layout == OutputLayout::SplitStack {
+                    crate::camera::split_crops(
+                        index,
+                        framing.src_w,
+                        framing.src_h,
+                        us_to_ms(v.start_us),
+                        us_to_ms(v.end_us),
+                        f64::from(out_w) / f64::from(even(f64::from(out_h) / 2.0)),
+                    )
+                } else {
+                    None
+                },
             };
+            if edl.output.layout == OutputLayout::SplitStack && seg.split.is_none() {
+                rep.diag(
+                    Level::Info,
+                    "split_stack_single",
+                    Some(i),
+                    "SplitStack found no stretch with two people clearly apart in this clip; it is shown as a normal crop".into(),
+                );
+            }
             t_out += seg.output_len_us();
             segments.push(seg);
         }
@@ -826,7 +846,7 @@ impl EdlSolver {
                 .is_some_and(|h| !h.trim().is_empty())
             || !edl.chapters.is_empty();
         let captions = overlay.then(|| {
-            let spec = edl.captions.unwrap_or_default();
+            let spec = edl.captions.clone().unwrap_or_default();
             let mut words = Vec::new();
             let mut breaks = Vec::new();
             for (i, s) in segments.iter().enumerate() {
@@ -867,20 +887,25 @@ impl EdlSolver {
             }
             words.retain(|w| w.end_us > w.start_us);
             let breaks: Vec<usize> = breaks.into_iter().filter(|&b| b > 0).collect();
-            let mut blocks = chunk(
-                &words,
-                &breaks,
-                &spec.grouping,
-                i64::from(self.config.caption_linger_ms) * US_PER_MS,
-            );
+            let mut blocks = if edl.caption_lines.is_empty() {
+                chunk(
+                    &words,
+                    &breaks,
+                    &spec.grouping,
+                    i64::from(self.config.caption_linger_ms) * US_PER_MS,
+                )
+            } else {
+                resolve_caption_lines(edl, &segments, &spec.grouping)
+            };
             for b in &mut blocks {
                 b.end_us = b.end_us.min(duration_us);
             }
             blocks.retain(|b| b.end_us > b.start_us);
             ResolvedCaptions {
+                font: spec.font.clone(),
+                highlight_color: spec.highlight_color,
                 style: spec.style,
                 position: spec.position,
-                blocks,
                 headline: edl
                     .headline
                     .as_deref()
@@ -890,14 +915,33 @@ impl EdlSolver {
                 headline_end_us: edl
                     .headline_duration_ms
                     .map(|d| ms_to_us(u64::from(d)).min(duration_us)),
+                emoji: if spec.emoji {
+                    let emphasis: Vec<String> = edl
+                        .highlight_words
+                        .iter()
+                        .cloned()
+                        .chain(edl.word_colors.iter().map(|w| w.word.clone()))
+                        .collect();
+                    crate::emoji::pick(&blocks, &emphasis, &edl.emoji_words)
+                } else {
+                    Vec::new()
+                },
                 highlight_words: edl.highlight_words.clone(),
                 word_colors: edl.word_colors.clone(),
                 chapters: resolve_chapters(edl, &segments, duration_us),
+                blocks,
             }
         });
         let inserts = resolve_inserts(edl, &segments, duration_us);
         let texts = resolve_texts(edl, &segments, duration_us);
-        let sound = resolve_sound(edl, &segments, pinned, &inserts, duration_us);
+        let sound = resolve_sound(
+            edl,
+            &segments,
+            pinned,
+            &inserts,
+            captions.as_ref(),
+            duration_us,
+        );
         let logo = edl.logo.as_ref().map(|l| ResolvedLogo {
             path: l.path.clone(),
             placement: l.placement,
@@ -1393,6 +1437,82 @@ fn resolve_texts(
         .collect()
 }
 
+/// Hand-written caption lines on the output timeline: each line follows its
+/// source moment through cuts (one block per stretch that survives the
+/// edit), its words spread over the block by length, wrapped into two
+/// balanced lines when long.
+fn resolve_caption_lines(
+    edl: &SemanticEdl,
+    segments: &[ResolvedSegment],
+    grouping: &crate::edl::CaptionGrouping,
+) -> Vec<crate::captions::CaptionBlock> {
+    let mut blocks = Vec::new();
+    for l in &edl.caption_lines {
+        let (ls, le) = (ms_to_us(l.start_ms), ms_to_us(l.end_ms));
+        let mut pieces: Vec<(i64, i64)> = Vec::new();
+        for s in segments.iter().filter(|s| s.source == l.source) {
+            let (a, b) = (ls.max(s.video.start_us), le.min(s.video.end_us));
+            if b <= a {
+                continue;
+            }
+            let map = |t: i64| s.output_start_us + scale_us(t - s.video.start_us, s.speed);
+            let (oa, ob) = (map(a), map(b));
+            match pieces.last_mut() {
+                // A tighten cut inside the line: keep it one caption.
+                Some(last) if (oa - last.1).abs() <= 60_000 => last.1 = ob,
+                _ => pieces.push((oa, ob)),
+            }
+        }
+        let text: Vec<&str> = l.text.split_whitespace().collect();
+        if text.is_empty() {
+            continue;
+        }
+        let lines = crate::captions::balance_lines(&text, usize::from(grouping.max_chars).max(8));
+        let line_break = (lines.len() > 1)
+            .then(|| lines[0].split_whitespace().count())
+            .filter(|&k| k < text.len());
+        let weight: Vec<i64> = text.iter().map(|w| w.chars().count() as i64 + 1).collect();
+        let total: i64 = weight.iter().sum();
+        for (a, b) in pieces {
+            let mut t = a;
+            let words = text
+                .iter()
+                .zip(&weight)
+                .map(|(w, k)| {
+                    let end = t + (b - a) * k / total.max(1);
+                    let tw = TimedWord {
+                        text: (*w).to_owned(),
+                        start_us: t,
+                        end_us: end.max(t),
+                    };
+                    t = end;
+                    tw
+                })
+                .collect();
+            blocks.push(crate::captions::CaptionBlock {
+                start_us: a,
+                end_us: b,
+                words,
+                line_break,
+            });
+        }
+    }
+    blocks.sort_by_key(|b| b.start_us);
+    // Never overlap: a line leaves when the next arrives.
+    for k in 1..blocks.len() {
+        let next = blocks[k].start_us;
+        if blocks[k - 1].end_us > next {
+            blocks[k - 1].end_us = next;
+            for w in &mut blocks[k - 1].words {
+                w.start_us = w.start_us.min(next);
+                w.end_us = w.end_us.min(next);
+            }
+        }
+    }
+    blocks.retain(|b| b.end_us > b.start_us);
+    blocks
+}
+
 /// Chapters on the output timeline: each runs until the next one starts.
 fn resolve_chapters(
     edl: &SemanticEdl,
@@ -1446,6 +1566,7 @@ fn resolve_sound(
     segments: &[ResolvedSegment],
     pinned: &[bool],
     inserts: &[ResolvedInsert],
+    captions: Option<&ResolvedCaptions>,
     duration_us: i64,
 ) -> Option<ResolvedSound> {
     let spec = edl.sound.as_ref()?;
@@ -1477,12 +1598,35 @@ fn resolve_sound(
             }
         }
     }
-    if spec.pop_sfx == PopSfx::Pop {
+    if let Some(kind) = spec.pop_sfx.kind() {
         for i in inserts.iter().filter(|i| i.placement.is_card()) {
             sfx.push(SfxEvent {
-                kind: SfxKind::Pop,
+                kind,
                 at_us: i.start_us,
             });
+        }
+    }
+    if let (Some(kind), Some(c)) = (spec.emoji_sfx.kind(), captions) {
+        sfx.extend(c.emoji.iter().map(|e| SfxEvent {
+            kind,
+            at_us: e.start_us,
+        }));
+    }
+    if let (Some(kind), Some(c)) = (spec.keyword_sfx.kind(), captions) {
+        let norm = |w: &str| {
+            w.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\'')
+                .to_lowercase()
+        };
+        let keys: Vec<String> = c.word_colors.iter().map(|w| norm(&w.word)).collect();
+        let mut last = i64::MIN / 2;
+        for w in c.blocks.iter().flat_map(|b| &b.words) {
+            if w.start_us - last >= 1_500_000 && keys.contains(&norm(&w.text)) {
+                sfx.push(SfxEvent {
+                    kind,
+                    at_us: w.start_us,
+                });
+                last = w.start_us;
+            }
         }
     }
     sfx.retain(|e| (0..=duration_us).contains(&e.at_us));

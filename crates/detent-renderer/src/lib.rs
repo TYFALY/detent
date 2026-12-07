@@ -17,6 +17,7 @@
 )]
 #![warn(missing_docs)]
 
+pub mod emoji;
 pub mod encoder;
 pub mod error;
 pub mod exec;

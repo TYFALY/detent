@@ -174,7 +174,7 @@ pub fn run() -> Result<()> {
         }
         (None, true) => {
             let store = models::ModelStore::from_env();
-            let name = models::default_model_name(Some("en"));
+            let name = models::ModelSize::from_env().file_name(Some("en"));
             let cached = models::looks_like_ggml(&store.dir.join(name));
             if cached {
                 r.line(
@@ -187,7 +187,7 @@ pub fn run() -> Result<()> {
                     Status::Ok,
                     "speech",
                     &format!(
-                        "{backend_name}; the model (~150 MB) downloads to {} on the first index",
+                        "{backend_name}; the model {name} downloads to {} on the first index",
                         store.dir.display()
                     ),
                 );

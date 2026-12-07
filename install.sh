@@ -7,6 +7,7 @@
 #   DETENT_INSTALL_DIR   where to put the binary (default ~/.local/bin)
 #   DETENT_VERSION       a tag such as v0.2.0 (default: the latest release)
 #   DETENT_DOWNLOAD_BASE a mirror holding the release archives
+#   DETENT_INSTALL_FFMPEG 1 installs FFmpeg without asking, 0 never asks
 set -eu
 
 REPO="TYFALY/detent"
@@ -60,7 +61,8 @@ mkdir -p "$DIR"
 cp "$tmp/$name/detent" "$DIR/detent.new"
 chmod 755 "$DIR/detent.new"
 mv -f "$DIR/detent.new" "$DIR/detent"
-# Downloaded binaries are quarantined on macOS; this one is not notarized.
+# Downloaded binaries are quarantined on macOS, and a release built
+  # without signing secrets is not notarized.
 if [ "$os" = Darwin ]; then
   xattr -d com.apple.quarantine "$DIR/detent" 2>/dev/null || true
 fi
@@ -72,10 +74,31 @@ case ":$PATH:" in
 esac
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
+  # The package manager command for FFmpeg on this machine, if we know it.
+  sudo=""
+  [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo="sudo "
   if [ "$os" = Darwin ]; then
-    say "detent needs FFmpeg:  brew install ffmpeg"
+    if command -v brew >/dev/null 2>&1; then pm="brew install ffmpeg"; else pm=""; fi
+  elif command -v apt-get >/dev/null 2>&1; then pm="${sudo}apt-get install -y ffmpeg"
+  elif command -v dnf >/dev/null 2>&1; then pm="${sudo}dnf install -y ffmpeg"
+  elif command -v pacman >/dev/null 2>&1; then pm="${sudo}pacman -S --noconfirm ffmpeg"
+  elif command -v zypper >/dev/null 2>&1; then pm="${sudo}zypper install -y ffmpeg"
+  elif command -v apk >/dev/null 2>&1; then pm="${sudo}apk add ffmpeg"
+  else pm=""; fi
+  answer="${DETENT_INSTALL_FFMPEG:-}"
+  # Piped into sh, stdin is the script: ask on the terminal instead.
+  if [ -z "$answer" ] && [ -n "$pm" ] && { : < /dev/tty; } 2>/dev/null; then
+    printf 'detent needs FFmpeg. Install it now with "%s"? [y/N] ' "$pm" >&2
+    read -r reply < /dev/tty || reply=""
+    case "$reply" in [yY]*) answer=1 ;; *) answer=0 ;; esac
+  fi
+  if [ "$answer" = 1 ] && [ -n "$pm" ]; then
+    [ "${pm#*apt-get}" != "$pm" ] && sh -c "${sudo}apt-get update -qq" || true
+    sh -c "$pm" || say "FFmpeg install failed; install it yourself: $pm"
+  elif [ -n "$pm" ]; then
+    say "detent needs FFmpeg:  $pm"
   else
-    say "detent needs FFmpeg:  sudo apt install ffmpeg   (or your distro's package)"
+    say "detent needs FFmpeg: install it with your package manager (https://ffmpeg.org/download.html)"
   fi
 fi
 

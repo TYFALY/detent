@@ -15,6 +15,11 @@ dsp = []
 ffmpeg-cli = []
 # Word-level speech recognition via whisper.cpp (needs cmake + a C++ toolchain + clang for bindgen).
 whisper = ["dep:whisper-rs"]
+# whisper.cpp on the GPU (used automatically; DETENT_WHISPER_GPU=0 turns it off).
+# Metal: macOS (Xcode); CUDA: NVIDIA (CUDA toolkit); Vulkan: any GPU (Vulkan SDK).
+whisper-metal = ["whisper", "whisper-rs/metal"]
+whisper-cuda = ["whisper", "whisper-rs/cuda"]
+whisper-vulkan = ["whisper", "whisper-rs/vulkan"]
 # Built-in face detection: UltraFace (embedded) run by the pure-Rust tract engine.
 faces = ["dep:tract-onnx"]
 # Face detection through ONNX Runtime instead (loaded at run time).

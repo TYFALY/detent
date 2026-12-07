@@ -145,6 +145,8 @@ fn edl() -> SemanticEdl {
         headline: None,
         highlight_words: Vec::new(),
         word_colors: Vec::new(),
+        emoji_words: Vec::new(),
+        caption_lines: Vec::new(),
         chapters: Vec::new(),
         inserts: Vec::new(),
         texts: Vec::new(),

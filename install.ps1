@@ -5,6 +5,7 @@
 # Environment:
 #   DETENT_INSTALL_DIR   where to put detent.exe (default %LOCALAPPDATA%\detent\bin)
 #   DETENT_VERSION       a tag such as v0.2.0 (default: the latest release)
+#   DETENT_INSTALL_FFMPEG 1 installs FFmpeg with winget without asking, 0 never asks
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -50,7 +51,20 @@ if (-not (($userPath -split ';') -contains $dir)) {
 }
 
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-    Write-Host 'detent needs FFmpeg:  winget install Gyan.FFmpeg'
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    $answer = $env:DETENT_INSTALL_FFMPEG
+    if (-not $answer -and $winget -and [Environment]::UserInteractive) {
+        try {
+            $reply = Read-Host 'detent needs FFmpeg. Install it now with "winget install Gyan.FFmpeg"? [y/N]'
+            $answer = if ($reply -match '^[yY]') { '1' } else { '0' }
+        } catch { $answer = '0' }
+    }
+    if ($answer -eq '1' -and $winget) {
+        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+        Write-Host 'FFmpeg installed (open a new terminal so it is on PATH)'
+    } else {
+        Write-Host 'detent needs FFmpeg:  winget install Gyan.FFmpeg'
+    }
 }
 
 Write-Host ''

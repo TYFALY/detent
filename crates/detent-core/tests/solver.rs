@@ -2,8 +2,8 @@
 //! property-based invariant checks.
 
 use detent_core::edl::{
-    AccentColor, AspectPreset, AudioTransition, CaptionSpec, Chapter, CutSfx, EdlClip, Insert,
-    InsertPlacement, Intensity, MotionCue, MotionPreset, OutputSpec, PopSfx, SemanticEdl,
+    AccentColor, AspectPreset, AudioTransition, CaptionLine, CaptionSpec, Chapter, CutSfx, EdlClip,
+    Insert, InsertPlacement, Intensity, MotionCue, MotionPreset, OutputSpec, PopSfx, SemanticEdl,
     SoundSpec, TightenSpec, TransitionKind, VideoTransition, VideoTransitionKind, WordColor,
 };
 use detent_core::index::{
@@ -95,6 +95,8 @@ fn edl(clips: Vec<EdlClip>) -> SemanticEdl {
         headline: None,
         highlight_words: Vec::new(),
         word_colors: Vec::new(),
+        emoji_words: Vec::new(),
+        caption_lines: Vec::new(),
         chapters: Vec::new(),
         inserts: Vec::new(),
         texts: Vec::new(),
@@ -280,6 +282,64 @@ fn chapters_and_inserts_follow_their_clips() {
     let first_of_2 = t.segments.iter().find(|s| s.clip_index == 2).unwrap();
     let ch = &t.captions.as_ref().unwrap().chapters;
     assert_eq!(ch[1].start_us, first_of_2.output_start_us);
+}
+
+#[test]
+fn caption_lines_replace_auto_captions_and_follow_their_moment() {
+    let idx = talk();
+    // The second sentence first, then the first.
+    let mut e = edl(vec![clip(2_900, 4_700), clip(900, 2_300)]);
+    e.captions = Some(CaptionSpec::default());
+    e.caption_lines = vec![
+        CaptionLine {
+            source: 0,
+            start_ms: 1_000,
+            end_ms: 2_200,
+            text: "Bonjour mon ami.".into(),
+        },
+        CaptionLine {
+            source: 0,
+            start_ms: 3_000,
+            end_ms: 4_600,
+            text: "Ceci est la deuxième phrase, beaucoup plus longue que prévu.".into(),
+        },
+    ];
+    let r = EdlSolver::default().solve(&e, &idx).unwrap();
+    let c = r.timeline.captions.as_ref().unwrap();
+    let texts: Vec<String> = c
+        .blocks
+        .iter()
+        .map(|b| {
+            b.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    // Output order: the clip with the second sentence plays first.
+    assert_eq!(
+        texts,
+        [
+            "Ceci est la deuxième phrase, beaucoup plus longue que prévu.",
+            "Bonjour mon ami."
+        ]
+    );
+    assert!(c.blocks[0].start_us < 300_000, "{:?}", c.blocks[0]);
+    let second_clip = r.timeline.segments[1].output_start_us;
+    assert!(c.blocks[1].start_us >= second_clip);
+    // The long line wraps; the short one does not.
+    assert!(c.blocks[0].line_break.is_some());
+    assert!(c.blocks[1].line_break.is_none());
+    // Words are spread inside each block, in order.
+    for b in &c.blocks {
+        assert!(b.words.windows(2).all(|w| w[0].end_us <= w[1].start_us));
+        assert!(b.words.first().unwrap().start_us == b.start_us);
+    }
+    assert!(r.timeline.verify().is_empty(), "{:?}", r.timeline.verify());
+    // Without the caption look: refused.
+    e.captions = None;
+    assert!(EdlSolver::default().solve(&e, &idx).is_err());
 }
 
 #[test]
@@ -1060,6 +1120,8 @@ fn arb_scenario() -> impl Strategy<Value = Scenario> {
                             headline: None,
                             highlight_words: Vec::new(),
                             word_colors: Vec::new(),
+                            emoji_words: Vec::new(),
+                            caption_lines: Vec::new(),
                             chapters: Vec::new(),
                             inserts: Vec::new(),
                             texts: Vec::new(),

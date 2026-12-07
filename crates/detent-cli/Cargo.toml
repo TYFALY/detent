@@ -14,6 +14,9 @@ path = "src/main.rs"
 [features]
 default = []
 whisper = ["detent-indexer/whisper", "detent-mcp/whisper"]
+whisper-metal = ["whisper", "detent-mcp/whisper-metal"]
+whisper-cuda = ["whisper", "detent-mcp/whisper-cuda"]
+whisper-vulkan = ["whisper", "detent-mcp/whisper-vulkan"]
 onnx = ["detent-indexer/onnx", "detent-mcp/onnx"]
 
 [dependencies]

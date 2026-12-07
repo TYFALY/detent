@@ -16,7 +16,15 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_detent-mcp"))
+        Self::start_with(&[])
+    }
+
+    fn start_with(env: &[(&str, &Path)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_detent-mcp"));
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             // Never fetch a speech model from a test.
             .env("DETENT_AUTO_MODEL", "0")
             .stdin(Stdio::piped())
@@ -106,8 +114,8 @@ fn lists_tools_with_strict_schemas() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names.len(),
-        9,
-        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, make_shorts: {names:?}"
+        11,
+        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, make_shorts, fetch_broll, brand_kit: {names:?}"
     );
     let solve = tools
         .iter()
@@ -133,6 +141,29 @@ fn rejects_hallucinated_fields_at_the_boundary() {
     let failed = r.get("error").is_some() || r["result"]["isError"] == json!(true);
     assert!(failed, "{r}");
     assert!(r.to_string().contains("ffmpeg_filter"), "{r}");
+}
+
+#[test]
+fn brand_kits_save_list_and_refuse_bad_ones() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::start_with(&[("DETENT_BRAND_DIR", d.path())]);
+    let kit = json!({"description": "Acme", "captions": {"style": "WordBounce", "emoji": true},
+                     "output": {"audio_mix": "VoiceClean"}});
+    let r = c.call("brand_kit", json!({"name": "acme", "kit": kit}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert!(d.path().join("acme.json").is_file());
+    let r = c.call("brand_kit", json!({}));
+    assert!(r.to_string().contains("acme"), "{r}");
+    let r = c.call("brand_kit", json!({"name": "acme"}));
+    assert!(r.to_string().contains("VoiceClean"), "{r}");
+    // A typo in a kit is refused before it is saved.
+    let r = c.request(
+        "tools/call",
+        json!({"name": "brand_kit", "arguments": {"name": "bad", "kit": {"captions": {"style": "Huge"}}}}),
+    );
+    let failed = r.get("error").is_some() || r["result"]["isError"] == json!(true);
+    assert!(failed, "{r}");
+    assert!(!d.path().join("bad.json").exists());
 }
 
 fn fixture(dir: &Path) -> Option<std::path::PathBuf> {

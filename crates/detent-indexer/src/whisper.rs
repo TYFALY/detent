@@ -41,15 +41,21 @@ impl std::fmt::Debug for WhisperTranscriber {
 impl WhisperTranscriber {
     /// Loads a ggml model (e.g. `ggml-base.en.bin`). `language = None` auto-detects.
     pub fn new(model: &Path, language: Option<String>) -> Result<Self> {
-        let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-            .map_err(|e| {
-                IndexError::Transcriber(format!(
-                    "loading {}: {e}. The file is damaged or not a whisper.cpp GGML model: \
+        let mut params = WhisperContextParameters::default();
+        // GPU builds use the GPU unless told not to.
+        if std::env::var("DETENT_WHISPER_GPU")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+        {
+            params.use_gpu(false);
+        }
+        let ctx = WhisperContext::new_with_params(model, params).map_err(|e| {
+            IndexError::Transcriber(format!(
+                "loading {}: {e}. The file is damaged or not a whisper.cpp GGML model: \
                      delete it (detent downloads its default model again) or point \
                      DETENT_WHISPER_MODEL at another one",
-                    model.display()
-                ))
-            })?;
+                model.display()
+            ))
+        })?;
         let state = ctx
             .create_state()
             .map_err(|e| IndexError::Transcriber(e.to_string()))?;

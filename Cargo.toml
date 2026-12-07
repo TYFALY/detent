@@ -43,6 +43,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 base64 = "0.22"
 tempfile = "3.27"
+resvg = { version = "0.50", default-features = false }
 
 # dev
 proptest = "1.12"

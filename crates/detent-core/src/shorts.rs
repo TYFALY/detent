@@ -13,7 +13,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::edl::{AspectPreset, CaptionStyle, MotionPreset, OutputLayout, SemanticEdl};
+use crate::edl::{AspectPreset, AudioMix, CaptionStyle, MotionPreset, OutputLayout, SemanticEdl};
 use crate::error::Result;
 use crate::index::{FramingHint, MediaIndex, SubjectSource};
 
@@ -64,6 +64,13 @@ pub struct ShortStyle {
     /// Cut um/uh/er (default true).
     #[serde(default = "default_true")]
     pub remove_fillers: bool,
+    /// Audio finish (default `VoiceForward`; `VoiceClean` for noisy
+    /// recordings).
+    #[serde(default = "default_mix")]
+    pub audio_mix: AudioMix,
+    /// Emoji stickers on key words, with a pop (default false).
+    #[serde(default)]
+    pub emoji: bool,
     /// Progress bar along the bottom (default false).
     #[serde(default)]
     pub progress_bar: bool,
@@ -74,6 +81,9 @@ pub struct ShortStyle {
 
 fn default_captions() -> CaptionStyle {
     CaptionStyle::WordPunch
+}
+fn default_mix() -> AudioMix {
+    AudioMix::VoiceForward
 }
 fn default_silence() -> u32 {
     200
@@ -91,6 +101,8 @@ impl Default for ShortStyle {
             aspect: AspectPreset::default(),
             max_silence_ms: default_silence(),
             remove_fillers: true,
+            audio_mix: default_mix(),
+            emoji: false,
             progress_bar: false,
             thumbnails: true,
         }
@@ -180,7 +192,7 @@ pub fn short_edl(
             "layout": framing.layout,
             "opening_pop": true,
             "grade": "MobilePop",
-            "audio_mix": "VoiceForward",
+            "audio_mix": style.audio_mix,
             "progress_bar": style.progress_bar,
         },
     });
@@ -188,7 +200,10 @@ pub fn short_edl(
         v["motion_cues"] = serde_json::json!([{ "clip": 0, "preset": framing.camera }]);
     }
     if has_words {
-        v["captions"] = serde_json::json!({ "style": style.captions });
+        v["captions"] = serde_json::json!({ "style": style.captions, "emoji": style.emoji });
+        if style.emoji {
+            v["sound"] = serde_json::json!({ "emoji_sfx": "Pop" });
+        }
     }
     if let Some(h) = req.headline.as_deref().filter(|h| !h.trim().is_empty()) {
         v["headline"] = serde_json::json!(h);
@@ -223,7 +238,10 @@ mod tests {
         // The synthetic index has two people taking turns.
         assert_eq!(framing.camera, MotionPreset::SpeakerFollow);
         assert_eq!(edl.output.layout, OutputLayout::Crop);
-        assert_eq!(edl.captions.unwrap().style, CaptionStyle::WordPunch);
+        assert_eq!(
+            edl.captions.as_ref().unwrap().style,
+            CaptionStyle::WordPunch
+        );
         assert!(edl.tighten.unwrap().remove_fillers);
         assert_eq!(edl.headline_duration_ms, Some(3000));
         let r = EdlSolver::default().solve(&edl, &idx).unwrap();

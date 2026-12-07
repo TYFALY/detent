@@ -24,11 +24,13 @@
 #![warn(missing_docs)]
 
 pub mod align;
+pub mod brand;
 pub mod camera;
 pub mod campaign;
 pub mod captions;
 pub mod dsp;
 pub mod edl;
+pub mod emoji;
 pub mod error;
 pub mod index;
 pub mod moments;

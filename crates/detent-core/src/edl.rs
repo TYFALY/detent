@@ -51,6 +51,18 @@ pub struct SemanticEdl {
     /// Used by `WordPunch`, `WordBounce` and `BoldPop`.
     #[serde(default)]
     pub word_colors: Vec<WordColor>,
+    /// With `captions.emoji`: choose the emoji for a word yourself
+    /// (`{"word": "bitcoin", "emoji": "🚀"}`), or keep a word bare with an
+    /// empty `emoji`. Only emoji from the built-in set can be drawn.
+    #[serde(default)]
+    pub emoji_words: Vec<crate::emoji::EmojiWord>,
+    /// Captions you write yourself, replacing the automatic ones: a
+    /// translation, a corrected transcript, or captions for a file with no
+    /// transcript. Each line is timed in source ms (use the phrase timings
+    /// of the index digest) and follows the edit through cuts and reorders.
+    /// Needs `captions` for the look.
+    #[serde(default)]
+    pub caption_lines: Vec<CaptionLine>,
     /// Persistent step/section labels ("1. Choose Distro", "2. Get the ISO")
     /// shown under the captions from the start of `clip` until the next
     /// chapter begins. Requires `captions`.
@@ -408,6 +420,18 @@ pub enum AudioMix {
     /// Rumble cut, gentle compression and loudness normalisation to about
     /// -14 LUFS with peaks under -3 dBTP, so whispers and laughs stay even.
     VoiceForward,
+    /// `VoiceForward` plus cleanup for rough recordings: adaptive noise
+    /// reduction (hum, hiss, room and fan noise), a de-esser and a little
+    /// presence. Use it on laptop mics, phone footage and noisy rooms; on
+    /// clean studio audio `VoiceForward` alone sounds more natural.
+    VoiceClean,
+}
+
+impl AudioMix {
+    /// Whether the voice is compressed and loudness-normalised.
+    pub fn is_voice(self) -> bool {
+        matches!(self, Self::VoiceForward | Self::VoiceClean)
+    }
 }
 
 /// Caption visual preset.
@@ -469,6 +493,23 @@ pub struct WordColor {
     pub word: String,
     /// Its colour.
     pub color: AccentColor,
+}
+
+/// One caption line in source time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CaptionLine {
+    /// Index of the source file (as in `clips[].source`, default 0).
+    #[serde(default)]
+    pub source: usize,
+    /// Source start (ms).
+    pub start_ms: u64,
+    /// Source end (ms).
+    pub end_ms: u64,
+    /// The text: up to about two caption lines (max 80 characters); split
+    /// longer sentences into several lines.
+    #[schemars(length(min = 1, max = 80))]
+    pub text: String,
 }
 
 /// A persistent section label.
@@ -562,6 +603,19 @@ pub enum PopSfx {
     None,
     /// A bubbly "pop" with a fast downward pitch sweep (synthesised).
     Pop,
+    /// A short bright bell "ding" (synthesised).
+    Ding,
+}
+
+impl PopSfx {
+    /// The effect played, if any.
+    pub fn kind(self) -> Option<crate::timeline::SfxKind> {
+        match self {
+            Self::None => None,
+            Self::Pop => Some(crate::timeline::SfxKind::Pop),
+            Self::Ding => Some(crate::timeline::SfxKind::Ding),
+        }
+    }
 }
 
 /// Background music under the voice.
@@ -601,6 +655,13 @@ pub struct SoundSpec {
     /// Effect when a card pops in.
     #[serde(default)]
     pub pop_sfx: PopSfx,
+    /// Effect when an emoji sticker pops in (`captions.emoji`).
+    #[serde(default)]
+    pub emoji_sfx: PopSfx,
+    /// Effect on every `word_colors` word (at most one per 1.5 s), the
+    /// "ding on the keyword" of commentary shorts.
+    #[serde(default)]
+    pub keyword_sfx: PopSfx,
     /// Effect level relative to the voice (dB).
     #[serde(default = "default_sfx_db")]
     #[schemars(range(min = -30.0, max = 0.0))]
@@ -656,7 +717,7 @@ impl Default for CaptionGrouping {
 }
 
 /// Caption settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CaptionSpec {
     /// Visual preset.
@@ -668,6 +729,22 @@ pub struct CaptionSpec {
     /// Grouping rules.
     #[serde(default)]
     pub grouping: CaptionGrouping,
+    /// Pop a matching emoji above the captions on key words ("money" 💰,
+    /// "insane" 🤯, "fire" 🔥...): at most one per caption, 1.5 s apart,
+    /// preferring `highlight_words` and `word_colors`. Override per word with
+    /// `emoji_words`.
+    #[serde(default)]
+    pub emoji: bool,
+    /// Font family for the captions, headline, chapters and texts, e.g. a
+    /// brand font such as "Montserrat ExtraBold". It must be installed on
+    /// the machine that renders; libass falls back to a similar font
+    /// otherwise. Default: the style's font (Arial Black for most).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 60))]
+    pub font: Option<String>,
+    /// Colour of `highlight_words` (default `Green`).
+    #[serde(default)]
+    pub highlight_color: Option<AccentColor>,
 }
 
 /// Output aspect ratio.
@@ -742,6 +819,11 @@ pub enum OutputLayout {
     /// about 70% of a 9:16 frame instead of a thin strip. Best for cinematic
     /// trailers and gameplay where the action is near the centre.
     FitBlurTall,
+    /// Two people stacked: the left person in the top half, the right
+    /// person in the bottom half, a thin line between. For podcasts and
+    /// interviews filmed in one wide shot. Clips where two people are not
+    /// both in shot fall back to `Crop` with the clip's motion preset.
+    SplitStack,
 }
 
 fn default_height() -> u32 {
@@ -1295,6 +1377,64 @@ impl SemanticEdl {
                 issues.push(ValidationIssue::new(
                     "/headline_duration_ms",
                     "headline_duration_ms needs a headline",
+                ));
+            }
+        }
+        if let Some(f) = self.captions.as_ref().and_then(|c| c.font.as_deref()) {
+            let n = f.trim().chars().count();
+            if n == 0 || n > 60 || f.contains([',', '{', '}', '\\', '\n']) {
+                issues.push(ValidationIssue::new(
+                    "/captions/font",
+                    "font must be a font family name of 1-60 characters without , { } \\",
+                ));
+            }
+        }
+        if !self.caption_lines.is_empty() && self.captions.is_none() {
+            issues.push(ValidationIssue::new(
+                "/caption_lines",
+                "caption_lines need `captions` (the caption look)",
+            ));
+        }
+        for (i, l) in self.caption_lines.iter().enumerate() {
+            let p = format!("/caption_lines/{i}");
+            let len = l.text.trim().chars().count();
+            if len == 0 || len > 80 {
+                issues.push(ValidationIssue::new(
+                    format!("{p}/text"),
+                    format!("text must be 1-80 characters (got {len}); split long sentences into several lines"),
+                ));
+            }
+            if l.end_ms <= l.start_ms {
+                issues.push(ValidationIssue::new(
+                    format!("{p}/end_ms"),
+                    "end_ms must be after start_ms",
+                ));
+            }
+            if indexes.get(l.source).is_none() {
+                issues.push(ValidationIssue::new(
+                    format!("{p}/source"),
+                    format!("source {} out of range (0..{})", l.source, indexes.len()),
+                ));
+            }
+        }
+        for (i, w) in self.emoji_words.iter().enumerate() {
+            let len = w.word.trim().chars().count();
+            if len == 0 || len > 40 {
+                issues.push(ValidationIssue::new(
+                    format!("/emoji_words/{i}/word"),
+                    "word must be 1-40 characters",
+                ));
+            }
+            if !w.emoji.trim().is_empty() && crate::emoji::entry(&w.emoji).is_none() {
+                let some: Vec<&str> = crate::emoji::all().take(24).collect();
+                issues.push(ValidationIssue::new(
+                    format!("/emoji_words/{i}/emoji"),
+                    format!(
+                        "{:?} is not in the built-in emoji set; use one of {} … (`detent schema emoji` lists all {})",
+                        w.emoji,
+                        some.join(" "),
+                        crate::emoji::TABLE.len()
+                    ),
                 ));
             }
         }

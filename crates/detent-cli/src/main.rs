@@ -52,6 +52,10 @@ enum Cmd {
         /// Language for whisper (e.g. `en`); auto-detect when omitted.
         #[arg(long)]
         language: Option<String>,
+        /// Speech model to download and use when no `--whisper-model` is given:
+        /// tiny, base (default), small, medium or large-turbo.
+        #[arg(long)]
+        model_size: Option<detent_mcp::models::ModelSize>,
         /// Print the LLM digest as JSON instead of a summary.
         #[arg(long)]
         digest: bool,
@@ -72,6 +76,10 @@ enum Cmd {
         /// Also write the full solve report here.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Brand kit (saved name or JSON file) filling in the look the EDL
+        /// leaves at its defaults.
+        #[arg(long)]
+        brand: Option<String>,
     },
     /// Render a resolved timeline.
     Render {
@@ -183,6 +191,36 @@ enum Cmd {
         /// Quality preset.
         #[arg(long, value_enum, default_value_t = QualityArg::Standard)]
         quality: QualityArg,
+        /// Brand kit (saved name or JSON file); its look replaces the house
+        /// style.
+        #[arg(long)]
+        brand: Option<String>,
+    },
+    /// Save, show or list brand kits (`detent schema brand` for the format).
+    Brand {
+        #[command(subcommand)]
+        action: BrandCmd,
+    },
+    /// Download stock B-roll (Pexels or Pixabay) for `inserts`. Needs
+    /// PEXELS_API_KEY or PIXABAY_API_KEY.
+    Broll {
+        /// What to show, e.g. "city traffic at night".
+        query: String,
+        /// How many (1-6).
+        #[arg(short = 'n', long, default_value_t = 3)]
+        count: usize,
+        /// Picture shape.
+        #[arg(long, value_enum, default_value_t = OrientationArg::Portrait)]
+        orientation: OrientationArg,
+        /// Photos instead of videos.
+        #[arg(long)]
+        photo: bool,
+        /// Use Pixabay even when a Pexels key is set.
+        #[arg(long)]
+        pixabay: bool,
+        /// Download folder.
+        #[arg(short, long, default_value = "broll")]
+        out: PathBuf,
     },
     /// Check a clip against a campaign's rules before posting.
     Check {
@@ -254,6 +292,31 @@ enum ThumbAspectArg {
     Square,
 }
 
+#[derive(Subcommand)]
+enum BrandCmd {
+    /// Save a kit JSON file under a name.
+    Save {
+        /// 1-40 letters, digits, - or _.
+        name: String,
+        /// Kit JSON file.
+        file: PathBuf,
+    },
+    /// Print a saved kit.
+    Show {
+        /// Kit name.
+        name: String,
+    },
+    /// List saved kits.
+    List,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OrientationArg {
+    Portrait,
+    Landscape,
+    Square,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum SchemaArg {
     Edl,
@@ -262,6 +325,10 @@ enum SchemaArg {
     Campaign,
     Thumbnail,
     Shorts,
+    /// The built-in emoji and the words that trigger them.
+    Emoji,
+    /// Brand kit.
+    Brand,
 }
 
 fn main() -> Result<()> {
@@ -280,6 +347,7 @@ fn main() -> Result<()> {
             whisper_model,
             whisper_cli,
             language,
+            model_size,
             digest,
         } => {
             let files = expand_inputs(&input)?;
@@ -295,6 +363,7 @@ fn main() -> Result<()> {
                         whisper_model: whisper_model.clone(),
                         whisper_cli: whisper_cli.clone(),
                         language: language.clone(),
+                        model_size,
                     },
                     digest,
                 )?;
@@ -307,7 +376,8 @@ fn main() -> Result<()> {
             sources,
             out,
             report,
-        } => solve(&index, &sources, &edl, out, report),
+            brand,
+        } => solve(&index, &sources, &edl, out, report, brand.as_deref()),
         Cmd::Render {
             timeline,
             out,
@@ -406,6 +476,7 @@ fn main() -> Result<()> {
             max,
             plan,
             quality,
+            brand,
         } => {
             let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
             let plan: ShortsPlan = match plan {
@@ -422,6 +493,7 @@ fn main() -> Result<()> {
                 style: plan.style,
                 output_dir: out.map(|o| o.display().to_string()),
                 quality: quality_of(quality),
+                brand,
             };
             let tools = Tools::default();
             let renderer = Renderer::new(tools.clone())?;
@@ -465,6 +537,15 @@ fn main() -> Result<()> {
             let s = match which {
                 SchemaArg::Edl => SemanticEdl::json_schema(),
                 SchemaArg::Shorts => schemars::schema_for!(ShortsPlan),
+                SchemaArg::Brand => schemars::schema_for!(detent_core::brand::BrandKit),
+                SchemaArg::Emoji => {
+                    let m: serde_json::Map<String, serde_json::Value> = detent_core::emoji::TABLE
+                        .iter()
+                        .map(|(e, _, k)| ((*e).to_owned(), serde_json::json!(k)))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&m)?);
+                    return Ok(());
+                }
                 SchemaArg::Thumbnail => {
                     schemars::schema_for!(detent_core::thumbnail::ThumbnailSpec)
                 }
@@ -478,6 +559,68 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Doctor => doctor::run(),
+        Cmd::Brand { action } => {
+            use detent_mcp::brands;
+            match action {
+                BrandCmd::Save { name, file } => {
+                    let kit = detent_core::brand::BrandKit::from_json(
+                        &std::fs::read_to_string(&file)
+                            .with_context(|| format!("reading {}", file.display()))?,
+                    )?;
+                    let p = brands::save(&name, &kit)?;
+                    println!("saved {name} → {}", p.display());
+                }
+                BrandCmd::Show { name } => {
+                    println!("{}", serde_json::to_string_pretty(&brands::load(&name)?)?);
+                }
+                BrandCmd::List => {
+                    let l = brands::list();
+                    if l.is_empty() {
+                        println!("no brand kits in {}", brands::brand_dir().display());
+                    }
+                    for k in l {
+                        println!("{}  {}", k.name, k.description.unwrap_or_default());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Broll {
+            query,
+            count,
+            orientation,
+            photo,
+            pixabay,
+            out,
+        } => {
+            use detent_mcp::broll;
+            let q = broll::BrollQuery {
+                query,
+                count,
+                orientation: match orientation {
+                    OrientationArg::Portrait => broll::Orientation::Portrait,
+                    OrientationArg::Landscape => broll::Orientation::Landscape,
+                    OrientationArg::Square => broll::Orientation::Square,
+                },
+                kind: if photo {
+                    broll::MediaKind::Photo
+                } else {
+                    broll::MediaKind::Video
+                },
+                provider: pixabay.then_some(broll::Provider::Pixabay),
+            };
+            for i in broll::fetch(&q, &out)? {
+                let dur = i
+                    .duration_s
+                    .map_or_else(String::new, |d| format!(" {d:.0}s"));
+                println!(
+                    "{}  {}x{}{dur}  {}",
+                    i.path, i.width, i.height, i.description
+                );
+                println!("    {} — {}", i.credit, i.page_url);
+            }
+            Ok(())
+        }
         Cmd::Encoders => {
             let info = detent_renderer::FfmpegInfo::probe(Tools::default())?;
             println!(
@@ -664,12 +807,16 @@ fn solve(
     edl: &Path,
     out: Option<PathBuf>,
     report: Option<PathBuf>,
+    brand: Option<&str>,
 ) -> Result<()> {
     let mut idx = vec![read_index_file(index)?];
     for s in sources {
         idx.push(read_index_file(s)?);
     }
-    let edl = SemanticEdl::from_json(&std::fs::read_to_string(edl)?)?;
+    let mut edl = SemanticEdl::from_json(&std::fs::read_to_string(edl)?)?;
+    if let Some(b) = brand {
+        detent_mcp::brands::load(b)?.apply(&mut edl);
+    }
     let res = match EdlSolver::default().solve_sources(&edl, &idx) {
         Ok(r) => r,
         Err(detent_core::CoreError::Validation(issues)) => {

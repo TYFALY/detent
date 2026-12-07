@@ -20,6 +20,17 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Optional code signing: add these repository secrets to sign the
+      # macOS and Windows binaries. Without them the steps are skipped.
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,14 +63,47 @@ jobs:
         if: runner.os == 'macOS'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
       - name: Build
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
+      # Speech on the GPU through Metal; if that build fails, ship the CPU
+      # build rather than no macOS binary.
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked -p detent-cli --features whisper-metal --target ${{ matrix.target }} \
+            || cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
       - name: Build (Windows)
         if: runner.os == 'Windows'
         run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
         env:
           # The runner ships MSVC, CMake and LLVM (libclang for bindgen).
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS' && env.MACOS_CERT_P12 != ''
+        run: |
+          bin=target/${{ matrix.target }}/release/detent
+          echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+          security create-keychain -p ci build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci build.keychain
+          security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+          codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$bin"
+          if [ -n "$APPLE_ID" ]; then
+            ditto -c -k --keepParent "$bin" notarize.zip
+            xcrun notarytool submit notarize.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" --wait
+          fi
+          rm -f cert.p12 notarize.zip
+      - name: Sign (Windows)
+        if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\${{ matrix.target }}\release\detent.exe"
+          Remove-Item $pfx
       - name: Smoke test
         shell: bash
         run: |
@@ -103,6 +147,92 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # A Homebrew formula for the prebuilt binaries. Copy it into a tap
+      # repository (TYFALY/homebrew-detent, Formula/detent.rb) to enable
+      # `brew install TYFALY/detent/detent`.
+      - name: Homebrew formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sum() { cut -d ' ' -f 1 < "dist/detent-$1.tar.gz.sha256"; }
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          cat > dist/detent.rb <<RUBY
+          class Detent < Formula
+            desc "Local-first video editing engine for Claude: clips, captions and thumbnails"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+            version "${version}"
+            license "MIT"
+            depends_on "ffmpeg"
+            on_macos do
+              url "${base}/detent-aarch64-apple-darwin.tar.gz"
+              sha256 "$(sum aarch64-apple-darwin)"
+            end
+            on_linux do
+              on_intel do
+                url "${base}/detent-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sum x86_64-unknown-linux-gnu)"
+              end
+              on_arm do
+                url "${base}/detent-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sum aarch64-unknown-linux-gnu)"
+              end
+            end
+            def install
+              bin.install "detent"
+            end
+            test do
+              system "#{bin}/detent", "--version"
+            end
+          end
+          RUBY
+          sed -i 's/^          //' dist/detent.rb
+          cat dist/detent.rb
+      # winget manifests for the Windows zip (a portable exe inside a zip).
+      # Submit them to microsoft/winget-pkgs (manifests/t/TYFALY/detent/<version>/)
+      # to enable `winget install TYFALY.detent`.
+      - name: winget manifests
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          sha=$(cut -d ' ' -f 1 < dist/detent-x86_64-pc-windows-msvc.zip.sha256 | tr 'a-f' 'A-F')
+          cat > dist/TYFALY.detent.yaml <<YAML
+          PackageIdentifier: TYFALY.detent
+          PackageVersion: ${version}
+          DefaultLocale: en-US
+          ManifestType: version
+          ManifestVersion: 1.6.0
+          YAML
+          cat > dist/TYFALY.detent.installer.yaml <<YAML
+          PackageIdentifier: TYFALY.detent
+          PackageVersion: ${version}
+          InstallerType: zip
+          NestedInstallerType: portable
+          NestedInstallerFiles:
+            - RelativeFilePath: detent-x86_64-pc-windows-msvc\\detent.exe
+              PortableCommandAlias: detent
+          Dependencies:
+            PackageDependencies:
+              - PackageIdentifier: Gyan.FFmpeg
+          Installers:
+            - Architecture: x64
+              InstallerUrl: ${base}/detent-x86_64-pc-windows-msvc.zip
+              InstallerSha256: ${sha}
+          ManifestType: installer
+          ManifestVersion: 1.6.0
+          YAML
+          cat > dist/TYFALY.detent.locale.en-US.yaml <<YAML
+          PackageIdentifier: TYFALY.detent
+          PackageVersion: ${version}
+          PackageLocale: en-US
+          Publisher: TYFALY
+          PackageName: detent
+          License: MIT
+          ShortDescription: "Local-first video editing engine for Claude: clips, captions and thumbnails"
+          PackageUrl: https://github.com/${GITHUB_REPOSITORY}
+          ManifestType: defaultLocale
+          ManifestVersion: 1.6.0
+          YAML
+          sed -i 's/^          //' dist/TYFALY.detent*.yaml
+          cat dist/TYFALY.detent*.yaml
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

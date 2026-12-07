@@ -214,6 +214,8 @@ impl Renderer {
                     word_colors: c.map_or(&[][..], |c| &c.word_colors),
                     chapters: c.map_or(&[][..], |c| &c.chapters),
                     texts: &t.texts,
+                    font: c.and_then(|c| c.font.as_deref()),
+                    highlight_color: c.and_then(|c| c.highlight_color),
                 },
             );
             let p = work.path().join("captions.ass");
@@ -233,7 +235,7 @@ impl Renderer {
                 .map(|m| m.path.as_str()),
         );
         extra_files.extend(t.logo.as_ref().map(|l| l.path.as_str()));
-        let resolved = extra_files
+        let mut resolved = extra_files
             .into_iter()
             .map(|f| {
                 let p = absolute(Path::new(f))?;
@@ -241,6 +243,19 @@ impl Renderer {
                 Ok((f.to_owned(), p))
             })
             .collect::<Result<Vec<(String, PathBuf)>>>()?;
+        // Emoji stickers are drawn from the built-in SVGs into the temp dir.
+        if let Some(c) = &t.captions {
+            let px = crate::graph::emoji_px(t);
+            for e in &c.emoji {
+                let name = crate::emoji::png_name(&e.file);
+                if resolved.iter().any(|(n, _)| *n == name) {
+                    continue;
+                }
+                let p = work.path().join(&name);
+                crate::emoji::write_png(&e.file, px, &p)?;
+                resolved.push((name, p));
+            }
+        }
         let n = t.segments.len();
         let batch = opts.batch_segments.unwrap_or(BATCH_SEGMENTS).max(1);
         let started = Instant::now();

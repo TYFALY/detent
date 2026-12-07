@@ -26,14 +26,115 @@ const GGML_MAGIC: [u8; 4] = [0x6c, 0x6d, 0x67, 0x67];
 /// useful model, tiny, is about 75 MB).
 const MIN_MODEL_BYTES: u64 = 30_000_000;
 
-/// The model used when none is configured: English-only `base.en` when the
-/// language is English, the multilingual `base` otherwise (both ~148 MB,
-/// about 10x realtime on a laptop CPU).
-pub fn default_model_name(language: Option<&str>) -> &'static str {
-    match language {
-        Some(l) if l.eq_ignore_ascii_case("en") => "ggml-base.en.bin",
-        _ => "ggml-base.bin",
+/// Which whisper model to download. Bigger is more accurate and slower.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelSize {
+    /// ~75 MB; fastest, rough on names and accents.
+    Tiny,
+    /// ~145 MB; the default: about 10x realtime on a laptop CPU.
+    #[default]
+    Base,
+    /// ~470 MB; clearly better on accents, music and crosstalk; ~3x slower.
+    Small,
+    /// ~1.5 GB; near the best, slow on CPU.
+    Medium,
+    /// ~550 MB (large-v3-turbo, 5-bit): near large-v3 accuracy, multilingual
+    /// only; slower than small, much faster than medium.
+    LargeTurbo,
+}
+
+impl ModelSize {
+    /// Every size, smallest first.
+    pub const ALL: [Self; 5] = [
+        Self::Tiny,
+        Self::Base,
+        Self::Small,
+        Self::Medium,
+        Self::LargeTurbo,
+    ];
+
+    /// The name used in JSON and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::LargeTurbo => "large-turbo",
+        }
     }
+
+    /// Rough download size, for the log line.
+    pub fn approx_mb(self) -> u32 {
+        match self {
+            Self::Tiny => 75,
+            Self::Base => 145,
+            Self::Small => 470,
+            Self::Medium => 1_500,
+            Self::LargeTurbo => 550,
+        }
+    }
+
+    /// The ggml file: English-only `.en` models when the language is English
+    /// (they are more accurate on English at the same size), multilingual
+    /// otherwise.
+    pub fn file_name(self, language: Option<&str>) -> &'static str {
+        let en = language.is_some_and(|l| l.eq_ignore_ascii_case("en"));
+        match (self, en) {
+            (Self::Tiny, true) => "ggml-tiny.en.bin",
+            (Self::Tiny, false) => "ggml-tiny.bin",
+            (Self::Base, true) => "ggml-base.en.bin",
+            (Self::Base, false) => "ggml-base.bin",
+            (Self::Small, true) => "ggml-small.en.bin",
+            (Self::Small, false) => "ggml-small.bin",
+            (Self::Medium, true) => "ggml-medium.en.bin",
+            (Self::Medium, false) => "ggml-medium.bin",
+            (Self::LargeTurbo, _) => "ggml-large-v3-turbo-q5_0.bin",
+        }
+    }
+
+    /// From `DETENT_WHISPER_SIZE`, else `base`.
+    pub fn from_env() -> Self {
+        std::env::var("DETENT_WHISPER_SIZE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl std::str::FromStr for ModelSize {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        let s = match s.as_str() {
+            "large" | "large-v3-turbo" | "turbo" => "large-turbo",
+            other => other,
+        };
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s)
+            .ok_or_else(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|m| m.as_str()).collect();
+                format!("unknown model size {s:?}; use one of {}", names.join(", "))
+            })
+    }
+}
+
+/// The model used when none is configured: `base`, English-only when the
+/// language is English.
+pub fn default_model_name(language: Option<&str>) -> &'static str {
+    ModelSize::Base.file_name(language)
 }
 
 /// The folder models are cached in.
@@ -137,8 +238,12 @@ impl ModelStore {
         std::fs::create_dir_all(&self.dir)?;
         let url = format!("{}/{name}", self.url_base.trim_end_matches('/'));
         let part = self.dir.join(format!("{name}.part"));
+        let mb = ModelSize::ALL
+            .into_iter()
+            .find(|m| m.file_name(Some("en")) == name || m.file_name(None) == name)
+            .map_or_else(String::new, |m| format!(" (~{} MB, once)", m.approx_mb()));
         log(&format!(
-            "downloading the speech model {name} (~150 MB, once) to {}",
+            "downloading the speech model {name}{mb} to {}",
             self.dir.display()
         ));
         let status = Command::new("curl")
@@ -203,6 +308,29 @@ mod tests {
         assert_eq!(default_model_name(Some("EN")), "ggml-base.en.bin");
         assert_eq!(default_model_name(Some("fr")), "ggml-base.bin");
         assert_eq!(default_model_name(None), "ggml-base.bin");
+    }
+
+    #[test]
+    fn sizes_parse_and_map_to_files() {
+        assert_eq!("small".parse::<ModelSize>(), Ok(ModelSize::Small));
+        assert_eq!("Turbo".parse::<ModelSize>(), Ok(ModelSize::LargeTurbo));
+        assert!(
+            "huge"
+                .parse::<ModelSize>()
+                .unwrap_err()
+                .contains("large-turbo")
+        );
+        assert_eq!(ModelSize::Small.file_name(Some("en")), "ggml-small.en.bin");
+        assert_eq!(ModelSize::Medium.file_name(Some("de")), "ggml-medium.bin");
+        assert_eq!(
+            ModelSize::LargeTurbo.file_name(Some("en")),
+            "ggml-large-v3-turbo-q5_0.bin"
+        );
+        let j: ModelSize = serde_json::from_str("\"large-turbo\"").unwrap();
+        assert_eq!(j, ModelSize::LargeTurbo);
+        for m in ModelSize::ALL {
+            assert_eq!(m.as_str().parse::<ModelSize>(), Ok(m));
+        }
     }
 
     #[test]

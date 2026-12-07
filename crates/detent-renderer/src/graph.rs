@@ -334,6 +334,27 @@ fn segments(
             stmts.push(format!(
                 "[g{i}][p{i}]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1{conv}{post},setsar=1[v{i}]"
             ));
+        } else if let Some([top, bottom]) = &seg.split {
+            // SplitStack: two static crops stacked, a thin white line between.
+            let (rw, rh) = raster;
+            let th = rh / 2 / 2 * 2;
+            let line = ((f64::from(rh) * 0.003).round() as u32 / 2 * 2).max(2);
+            let crop = |k: &detent_core::camera::CropKeyframe, oh: u32| {
+                let w = (k.w as u32 / 2 * 2).max(2);
+                let h = (k.h as u32 / 2 * 2).max(2);
+                format!(
+                    "crop={w}:{h}:{:.0}:{:.0},scale={rw}:{oh}:flags=lanczos,setsar=1",
+                    k.x.max(0.0),
+                    k.y.max(0.0)
+                )
+            };
+            stmts.push(format!("{head},split=2[sa{i}][sb{i}]"));
+            stmts.push(format!("[sa{i}]{}[ta{i}]", crop(top, th)));
+            stmts.push(format!("[sb{i}]{}[tb{i}]", crop(bottom, rh - th)));
+            stmts.push(format!(
+                "[ta{i}][tb{i}]vstack=inputs=2,drawbox=x=0:y={}:w=iw:h={line}:color=white@0.9:t=fill{conv}{post},setsar=1[v{i}]",
+                th - line / 2
+            ));
         } else {
             stmts.push(format!("{head}{cam}{conv}{post},setsar=1[v{i}]"));
         }
@@ -513,6 +534,60 @@ fade=t=out:st={out_st:.3}:d={CARD_OUT_S}:alpha=1[ins{j}]",
     ]
 }
 
+/// Side of an emoji sticker in output pixels (even): 17% of the short side.
+pub fn emoji_px(t: &ResolvedTimeline) -> u32 {
+    let short = t.output.width.min(t.output.height);
+    ((f64::from(short) * 0.17) as u32 / 2 * 2).max(16)
+}
+
+/// Seconds an emoji sticker takes to pop in.
+const EMOJI_POP_S: f64 = 0.18;
+
+/// Filters for emoji sticker `j` (input `input`, a `emoji_px` square PNG),
+/// centred just above the captions (below them when captions sit at the
+/// top), popping in from 30% with a small overshoot.
+fn emoji_overlay(
+    t: &ResolvedTimeline,
+    j: usize,
+    input: usize,
+    base: &str,
+    out: &str,
+) -> Vec<String> {
+    let Some(c) = t.captions.as_ref() else {
+        return Vec::new();
+    };
+    let e = &c.emoji[j];
+    let px = emoji_px(t);
+    let pf = f64::from(px);
+    let hf = f64::from(t.output.height);
+    let (top, bottom) = detent_core::captions::caption_band(c.style, c.position, t.output.height);
+    let gap = hf * 0.012;
+    let cy = if c.position == detent_core::edl::CaptionPosition::Upper {
+        bottom + gap + pf / 2.0
+    } else {
+        top - gap - pf / 2.0
+    }
+    .clamp(pf * 0.6, hf - pf * 0.6);
+    let (s, en) = (e.start_us as f64 / 1e6, e.end_us as f64 / 1e6);
+    let fps = t.output.fps;
+    let p = format!("clip((t-{s:.6})/{EMOJI_POP_S},0,1)");
+    let k = format!("(0.3+0.7*(1+2.70158*pow({p}-1,3)+1.70158*pow({p}-1,2)))");
+    let canvas = ((pf * 1.12).ceil() as u32).div_ceil(2) * 2;
+    let out_st = (en - CARD_OUT_S).max(s);
+    vec![
+        format!(
+            "[{input}:v:0]fps={}/{},setpts=PTS-STARTPTS+{s:.6}/TB,format=rgba,\
+scale=w='2*trunc({px}*{k}/2)':h='2*trunc({px}*{k}/2)':eval=frame,\
+pad=w={canvas}:h={canvas}:x=(ow-iw)/2:y=(oh-ih)/2:color=black@0:eval=frame,\
+fade=t=out:st={out_st:.3}:d={CARD_OUT_S}:alpha=1[emo{j}]",
+            fps.num, fps.den
+        ),
+        format!(
+            "[{base}][emo{j}]overlay=x=(W-w)/2:y={cy:.0}-h/2:enable='between(t,{s:.3},{en:.3})':eof_action=pass[{out}]"
+        ),
+    ]
+}
+
 /// Synthesised effect sources (mono, 48 kHz), each `asplit` to its uses.
 fn sfx_source(kind: SfxKind) -> &'static str {
     match kind {
@@ -530,6 +605,11 @@ afade=t=in:d=0.25:curve=exp,afade=t=out:st=0.25:d=0.17:curve=exp"
         SfxKind::Pop => {
             "aevalsrc='0.8*sin(2*PI*(380*t+30*(1-exp(-30*t))))*exp(-t*22)':d=0.16:s=48000"
         }
+        // A bell: G6 with an inharmonic partial, a 2 ms attack and a
+        // 0.35 s ring.
+        SfxKind::Ding => {
+            "aevalsrc='(0.6*sin(2*PI*1568*t)+0.25*sin(2*PI*3920*t)*exp(-t*9))*min(1,t*500)*exp(-t*11)':d=0.38:s=48000"
+        }
     }
 }
 
@@ -537,24 +617,38 @@ const MIX_FORMAT: &str = "aformat=sample_fmts=fltp:sample_rates=48000:channel_la
 
 /// Voice processing, effects, ducked music and the final level, from
 /// `[achain]` to `[aout]`. The music input (if any) is `music_input`.
+/// Voice processing before the mix, ending with a comma (or empty).
+fn voice_chain(mix: AudioMix) -> &'static str {
+    match mix {
+        AudioMix::Source => "",
+        // Rumble cut, then 3:1 compression from -20 dBFS.
+        AudioMix::VoiceForward => {
+            "highpass=f=80,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
+        }
+        // Rumble cut; adaptive FFT noise reduction that tracks the noise
+        // floor (12 dB less hiss, hum and room tone, gentle enough to keep
+        // breaths natural); a de-esser for the sibilance compression brings
+        // out; +2 dB of presence at 3 kHz; then the same compressor.
+        AudioMix::VoiceClean => {
+            "highpass=f=80,afftdn=nr=12:nf=-45:tn=1,deesser=i=0.4:f=0.5,\
+equalizer=f=3000:t=q:w=1.2:g=2,\
+acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
+        }
+    }
+}
+
 fn audio_finish(t: &ResolvedTimeline, music_input: Option<usize>, stmts: &mut Vec<String>) {
-    let forward = t.output.audio_mix == AudioMix::VoiceForward;
+    let forward = t.output.audio_mix.is_voice();
+    let voice = voice_chain(t.output.audio_mix);
     let Some(sound) = t.sound.as_ref() else {
         stmts.push(if forward {
-            // Rumble cut, 3:1 compression from -20 dBFS, then single-pass
-            // loudness normalisation (which works at 192 kHz internally).
-            "[achain]highpass=f=80,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,\
-loudnorm=I=-14:TP=-3:LRA=9,aresample=48000[aout]"
-                .to_owned()
+            // Single-pass loudness normalisation (which works at 192 kHz
+            // internally) after the voice chain.
+            format!("[achain]{voice}loudnorm=I=-14:TP=-3:LRA=9,aresample=48000[aout]")
         } else {
             "[achain]anull[aout]".to_owned()
         });
         return;
-    };
-    let voice = if forward {
-        "highpass=f=80,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
-    } else {
-        ""
     };
     let music = music_input.zip(sound.music.as_ref());
     let duck = music.is_some_and(|(_, m)| m.duck);
@@ -584,7 +678,7 @@ loudnorm=I=-14:TP=-3:LRA=9,aresample=48000[aout]"
         }
         mix.push("mus".to_owned());
     }
-    for kind in [SfxKind::Whoosh, SfxKind::Click, SfxKind::Pop] {
+    for kind in [SfxKind::Whoosh, SfxKind::Click, SfxKind::Pop, SfxKind::Ding] {
         let uses: Vec<i64> = sound
             .sfx
             .iter()
@@ -662,7 +756,8 @@ fn finish(
             });
         }
     }
-    if t.logo.is_none() && !t.output.progress_bar {
+    let emoji = t.captions.as_ref().map_or(&[][..], |c| &c.emoji[..]);
+    if t.logo.is_none() && !t.output.progress_bar && emoji.is_empty() {
         stmts.push(format!(
             "[{base}]{pre}{subs}{}[vout]",
             encoder.upload_filter()
@@ -672,6 +767,16 @@ fn finish(
         let dur = t.duration_us as f64 / 1e6;
         stmts.push(format!("[{base}]{pre}{subs}null[vs]"));
         base = "vs".to_owned();
+        // Stickers go over the captions they illustrate.
+        for (j, e) in emoji.iter().enumerate() {
+            let out = format!("ve{j}");
+            stmts.extend(emoji_overlay(t, j, extra_base + extra.len(), &base, &out));
+            base = out;
+            extra.push(ExtraInput::Still {
+                path: crate::emoji::png_name(&e.file),
+                len_s: (e.end_us - e.start_us) as f64 / 1e6 + 0.1,
+            });
+        }
         if let Some(l) = &t.logo {
             let input = extra_base + extra.len();
             extra.push(ExtraInput::Still {
@@ -774,6 +879,7 @@ mod tests {
                 source: 0,
                 speed: 1.0,
                 gamma: 1.0,
+                split: None,
             }
         };
         ResolvedTimeline {
@@ -965,6 +1071,55 @@ mod tests {
             j.filter.contains("[vi2]format=yuv420p[vout]"),
             "{}",
             j.filter
+        );
+    }
+
+    #[test]
+    fn split_stack_stacks_two_crops_with_a_divider() {
+        let mut t = timeline();
+        let k = |x: f64| CropKeyframe {
+            t_us: 0,
+            x,
+            y: 10.0,
+            w: 607.5,
+            h: 540.0,
+        };
+        t.segments[0].split = Some([k(100.0), k(1200.0)]);
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        let (w, h) = (t.output.width, t.output.height);
+        assert!(f.contains("split=2[sa0][sb0]"), "{f}");
+        assert!(
+            f.contains(&format!(
+                "[sa0]crop=606:540:100:10,scale={w}:{}",
+                h / 2 / 2 * 2
+            )),
+            "{f}"
+        );
+        assert!(f.contains("[sb0]crop=606:540:1200:10"), "{f}");
+        assert!(f.contains("[ta0][tb0]vstack=inputs=2,drawbox="), "{f}");
+        // Other segments keep their camera.
+        assert!(!f.contains("[sa1]"), "{f}");
+        assert!(t.needs_reframe());
+    }
+
+    #[test]
+    fn voice_clean_denoises_before_the_voice_chain() {
+        let mut t = timeline();
+        t.output.audio_mix = AudioMix::VoiceClean;
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        assert!(
+            f.contains("[achain]highpass=f=80,afftdn=nr=12:nf=-45:tn=1,deesser="),
+            "{f}"
+        );
+        assert!(
+            f.contains("acompressor=") && f.contains("loudnorm=I=-14"),
+            "{f}"
+        );
+        t.output.audio_mix = AudioMix::Source;
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        assert!(
+            !f.contains("afftdn") && f.contains("[achain]anull[aout]"),
+            "{f}"
         );
     }
 

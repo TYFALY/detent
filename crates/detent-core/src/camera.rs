@@ -563,6 +563,68 @@ fn dedupe_constant(mut ks: Vec<CropKeyframe>) -> Vec<CropKeyframe> {
     ks
 }
 
+/// The two static crops of a `SplitStack` frame for source range
+/// `[start_ms, end_ms)`: the leftmost and the rightmost face of the
+/// multi-person scans, each framed at `aspect` (width / height of one half)
+/// with the eyes in the upper part of the window. `None` when fewer than
+/// three scans show two people clearly apart.
+pub fn split_crops(
+    index: &MediaIndex,
+    src_w: f64,
+    src_h: f64,
+    start_ms: u64,
+    end_ms: u64,
+    aspect: f64,
+) -> Option<[CropKeyframe; 2]> {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for s in index
+        .visual
+        .speakers
+        .iter()
+        .filter(|s| s.t_ms >= start_ms && s.t_ms < end_ms && s.faces.len() >= 2)
+    {
+        let by_x = |a: &&crate::index::ScanFace, b: &&crate::index::ScanFace| {
+            a.center().0.total_cmp(&b.center().0)
+        };
+        let (Some(l), Some(r)) = (s.faces.iter().min_by(by_x), s.faces.iter().max_by(by_x)) else {
+            continue;
+        };
+        if r.center().0 - l.center().0 < 0.15 {
+            continue;
+        }
+        left.push(*l);
+        right.push(*r);
+    }
+    if left.len() < 3 {
+        return None;
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let crop = |faces: &[crate::index::ScanFace]| {
+        let cx = median(faces.iter().map(|f| f.center().0).collect()) * src_w;
+        let cy = median(faces.iter().map(|f| f.center().1).collect()) * src_h;
+        let fh = median(faces.iter().map(|f| f64::from(f.h)).collect()) * src_h;
+        // Head and shoulders: the face is about a third of the window.
+        let mut h = (fh * 3.2).clamp(src_h * 0.3, src_h);
+        let mut w = h * aspect;
+        if w > src_w {
+            w = src_w;
+            h = w / aspect;
+        }
+        CropKeyframe {
+            t_us: 0,
+            x: (cx - w / 2.0).clamp(0.0, src_w - w),
+            y: (cy - 0.42 * h).clamp(0.0, src_h - h),
+            w,
+            h,
+        }
+    };
+    Some([crop(&left), crop(&right)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +806,23 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn split_crops_frame_both_people() {
+        let idx = crate::testkit::synthetic_index(20_000, 3);
+        let [top, bottom] = split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080.0 / 960.0).unwrap();
+        // Left person on top, right person below, both inside the frame.
+        assert!(top.x + top.w / 2.0 < bottom.x + bottom.w / 2.0);
+        for c in [top, bottom] {
+            assert!((c.w / c.h - 1.125).abs() < 1e-9);
+            assert!(c.x >= 0.0 && c.x + c.w <= 1920.0 + 1e-9);
+            assert!(c.y >= 0.0 && c.y + c.h <= 1080.0 + 1e-9);
+        }
+        // No multi-person scans: no split.
+        let mut one = idx.clone();
+        one.visual.speakers.clear();
+        assert!(split_crops(&one, 1920.0, 1080.0, 0, 20_000, 1.125).is_none());
     }
 
     #[test]

@@ -87,6 +87,10 @@ pub struct ResolvedSegment {
     /// Mid-tone gamma applied to this segment (1 = unchanged).
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub gamma: f64,
+    /// `SplitStack`: static crops (source pixels) for the top and bottom
+    /// halves. `None` renders the camera path full-frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<[crate::camera::CropKeyframe; 2]>,
 }
 
 impl ResolvedSegment {
@@ -149,6 +153,15 @@ pub struct ResolvedCaptions {
     /// Section labels on the output timeline, in order, non-overlapping.
     #[serde(default)]
     pub chapters: Vec<ResolvedChapter>,
+    /// Font family override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Colour of `highlight_words` (green when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<crate::edl::AccentColor>,
+    /// Emoji stickers above the captions, in order, non-overlapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emoji: Vec<crate::emoji::ResolvedEmoji>,
 }
 
 /// A section label on the output timeline.
@@ -319,6 +332,8 @@ pub enum SfxKind {
     Click,
     /// Bubbly pop.
     Pop,
+    /// Bright bell.
+    Ding,
 }
 
 impl SfxKind {
@@ -327,7 +342,7 @@ impl SfxKind {
     pub fn lead_us(self) -> i64 {
         match self {
             Self::Whoosh => 250_000,
-            Self::Click | Self::Pop => 0,
+            Self::Click | Self::Pop | Self::Ding => 0,
         }
     }
 }
@@ -401,7 +416,9 @@ impl ResolvedTimeline {
 
     /// True when any segment needs a moving or non-identity crop.
     pub fn needs_reframe(&self) -> bool {
-        if matches!(self.output.layout, Layout::FitBlur { .. }) {
+        if matches!(self.output.layout, Layout::FitBlur { .. })
+            || self.segments.iter().any(|s| s.split.is_some())
+        {
             return true;
         }
         self.segments.iter().any(|s| {

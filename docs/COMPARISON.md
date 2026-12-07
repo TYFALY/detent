@@ -16,27 +16,36 @@ An honest comparison with OpusClip, Submagic, Vizard, Descript and CapCut, as of
 | Self-review | `inspect_video` lets Claude look at its own render and fix it before saying it's done | Not applicable |
 | Batch output | `make_shorts` makes several finished shorts in one call, each with its framing chosen from the footage, a cover and a contact sheet; one bad short doesn't stop the batch | Batch clipping is their core feature; detent now matches it locally |
 
+| Brand kits | `detent brand` / `brand_kit`: a saved look applied with `--brand` / `brand`; checked when saved | Brand kits behind paid plans |
+| Emoji captions | 80 Twemoji stickers drawn into the frame (same on every machine), chosen from the words Claude emphasises, with optional pop or ding | Auto emoji (Submagic), usually from a fixed keyword list |
+
 ## Where they are still better, and what to do about it
 
 Ordered by how much each gap costs a new user.
 
-1. **Setup.** They open in a browser. detent now installs with one command (prebuilt binaries for Linux, macOS and Windows with whisper built in, checksum-verified), downloads its speech model on first use, and `detent doctor` says what is missing. FFmpeg is still a separate install, and the binaries are not code-signed, so macOS and Windows may warn on first run.
-   *Next:* a Homebrew tap and a winget manifest that pull in FFmpeg too; signed binaries.
-2. **Transcription quality.** Solved for setup (see 1), but `base` is the default model for speed. Hosted tools use larger models.
-   *Next:* let `index_media` take `model: small|medium` and download that size on demand; use the GPU (Metal, CUDA) builds of whisper.cpp where available.
-3. **Stock B-roll and AI visuals.** OpusClip and Submagic fill B-roll spots from stock libraries. detent's `inserts` need files the user supplies.
-   *Fix:* an optional `fetch_broll(query)` tool backed by Pexels or Pixabay (needs an API key), returning local files for `inserts`.
-4. **Active-speaker switching.** Now covered by `SpeakerFollow`. It cuts between faces; hosted tools also offer a split-screen layout with both speakers stacked.
-   *Next:* a `SplitStack` layout for two-person shots.
-5. **Caption extras.** Auto emoji, animated stickers and per-word sound effects (Submagic).
-   *Fix:* an `emoji` caption option mapping keywords to emoji (rendered with an emoji font through libass), plus SFX on `word_colors` words.
-6. **Translation and dubbing** (Descript, CapCut). Out of scope for a local engine, but captions in a second language are reachable: let Claude translate the caption blocks and pass them back as a caption track.
-7. **Voice cleanup** (Descript Studio Sound). `VoiceForward` is compression and loudness only.
-   *Fix:* add FFmpeg's `arnndn` (RNNoise) denoise as `audio_mix: VoiceClean`.
-8. **Brand kits and templates.** Save a named set of caption style, colours, logo and output settings, and apply it to any EDL.
-9. **Publishing and scheduling.** Out of scope; leave it to the platforms or to automation tools.
+1. **Setup.** They open in a browser. detent installs with one command, offers to install FFmpeg with the system package manager, downloads its speech model on first use, and `detent doctor` says what is missing. Each release now builds a Homebrew formula and winget manifests, both depending on FFmpeg, and the release workflow signs and notarizes the macOS binary and signs the Windows one when signing certificates are added as repository secrets.
+   *Still open:* signing needs an Apple Developer ID and a Windows code-signing certificate (until then the binaries are unsigned and macOS and Windows may warn on first run); the formula needs a tap repository (`TYFALY/homebrew-detent`) to be `brew install`-able, and the generated winget manifests (which pull in `Gyan.FFmpeg`) must be submitted to `microsoft/winget-pkgs` before `winget install TYFALY.detent` works.
+2. **Transcription quality.** `model_size` / `--model-size` picks `tiny` to `large-turbo` (whisper large-v3-turbo) and downloads it on demand. The macOS release transcribes on the GPU (Metal), and `whisper-cuda` and `whisper-vulkan` builds exist for NVIDIA and other GPUs.
+   *Still open:* the Linux and Windows releases are CPU-only, because a CUDA build would tie them to NVIDIA drivers; the GPU builds have not been tested on GPU hardware in CI.
+3. **AI visuals.** `fetch_broll` / `detent broll` downloads stock videos or photos from Pexels or Pixabay (free API key) for `inserts`. Hosted tools also generate images and pick B-roll spots automatically; with detent, Claude chooses the spots and the search words.
+4. **Captions.** Emoji stickers, per-word pop and ding, custom fonts and highlight colours are in. Animated sticker packs (Submagic) are not.
+5. **Translation and dubbing** (Descript, CapCut). `caption_lines` takes translated lines at source times, so Claude can caption a clip in another language. Dubbed voices are out of scope for a local engine.
+6. **Voice cleanup** (Descript Studio Sound). `audio_mix: VoiceClean` adds FFT denoising (`afftdn`), de-essing and a presence lift to `VoiceForward`. It handles steady noise (fans, hiss, hum); a neural model such as Studio Sound also removes echo and rebuilds the voice.
+7. **Layouts.** `SpeakerFollow` cuts between faces and `SplitStack` stacks two people from a wide shot. Three-person grids are not supported.
+8. **Publishing and scheduling.** Out of scope; leave it to the platforms or to automation tools.
 
-## Added in this round
+## Added in the latest round
+
+- Speech model sizes on demand, up to large-v3-turbo; GPU (Metal, CUDA, Vulkan) whisper builds, with Metal in the macOS release.
+- `VoiceClean` audio mix.
+- Emoji captions: 80 Twemoji SVGs embedded and rasterised with `resvg` at render time, `emoji_words` overrides, `emoji_sfx` and `keyword_sfx` with a new `Ding` sound; caption `font` and `highlight_color`.
+- `caption_lines`: your own (for example translated) caption track, mapped through cuts and speed changes.
+- `SplitStack` layout for two-person podcasts.
+- `fetch_broll` / `detent broll` (Pexels, Pixabay).
+- Brand kits: `brand_kit` / `detent brand`, `brand` on `solve_and_validate_edl` and `make_shorts`.
+- Install: FFmpeg offered by both installers; Homebrew formula, winget manifests and optional code signing in the release workflow.
+
+## Added in the round before
 
 - One-step install: `install.sh` / `install.ps1` download a release archive and verify its SHA-256; `.github/workflows/release.yml` builds Linux x64/ARM64, macOS ARM64 and Windows x64 with whisper built in on every `v*` tag.
 - Automatic speech model: the first index without a transcript downloads `ggml-base.en.bin` (or `ggml-base.bin`), checks the file's GGML header and size, and caches it.

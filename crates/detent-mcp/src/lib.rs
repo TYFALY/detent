@@ -17,10 +17,14 @@
 //!   thumbnail (face crop, bold text); returns the images.
 //! * `inspect_video` — contact sheet of any video, e.g. the rendered edit, so
 //!   the model can check its own work.
+//! * `fetch_broll` — stock B-roll (Pexels / Pixabay) as local files for `inserts`.
+//! * `brand_kit` — save, read and list brand kits applied with `brand`.
 //! * `make_shorts` — several finished shorts in one call: one house style,
 //!   framing chosen from the footage, a cover thumbnail and a contact sheet
 //!   for each.
 
+pub mod brands;
+pub mod broll;
 pub mod models;
 
 use std::path::{Path, PathBuf};
@@ -92,6 +96,18 @@ YouTube or Vertical9x16 for a Short's cover, `within_ms` = the clip used so the 
 video, `variants: 3` for an A/B test. It picks the sharpest frame with a big face on a vocal reaction \
 and returns the images: judge them, and re-run with `at_ms` from `alternatives` if a face looks \
 mid-blink or mid-word.
+Brand: if the user has a channel look, save it once with brand_kit(name, kit) (caption style, \
+`font`, `highlight_color`, emoji, brand `word_colors`, logo, sound, grade, audio_mix) and pass \
+`brand: name` to solve_and_validate_edl and make_shorts; brand_kit() lists saved kits.
+More craft: `captions.emoji: true` pops a matching emoji on key words (override with `emoji_words`; \
+`sound.emoji_sfx: Pop` adds a pop, `sound.keyword_sfx: Ding` dings on `word_colors` words). \
+`output.audio_mix: VoiceClean` denoises rough audio (laptop mics, noisy rooms). `output.layout: \
+SplitStack` stacks two people (left on top) for wide two-shot podcasts. B-roll: fetch_broll(query) \
+downloads stock clips or photos to use as `inserts` (needs a Pexels or Pixabay key); check them with \
+inspect_video first. Captions in another language or corrected wording: translate the digest phrases \
+and pass them as `caption_lines` [{start_ms, end_ms, text}] in source time (max 80 characters each). \
+If the transcript looks wrong (names, accents, noise), re-index with `model_size: small` or \
+`large-turbo`.
 6. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
 fix every failed rule and relay the reminders to the user.
 Never invent pixel coordinates or FFmpeg filters; the schema does not accept them.";
@@ -140,6 +156,12 @@ pub struct IndexMediaOptions {
     /// Spoken language for whisper (`en`, `fr`, …); auto-detected when omitted.
     #[serde(default)]
     pub language: Option<String>,
+    /// Size of the speech model to download and use when no `whisper_model` is
+    /// set: `tiny`, `base` (default), `small`, `medium` or `large-turbo`. Use
+    /// `small` or `large-turbo` for accents, noisy rooms, music or crosstalk,
+    /// and when the transcript of a `base` run looked wrong.
+    #[serde(default)]
+    pub model_size: Option<models::ModelSize>,
     /// Directory for index.json / grid.jpg (default: `<media>.detent/` next to the file).
     #[serde(default)]
     pub out_dir: Option<String>,
@@ -158,6 +180,7 @@ impl Default for IndexMediaOptions {
             transcript_json: None,
             whisper_model: None,
             language: None,
+            model_size: None,
             out_dir: None,
             include_image: true,
         }
@@ -224,6 +247,10 @@ pub struct SolveParams {
     /// several edits of one file never overwrites a timeline still to render.
     #[serde(default)]
     pub timeline_name: Option<String>,
+    /// A saved brand kit (name from `brand_kit`) or a kit JSON file: fills in
+    /// every look setting this EDL leaves at its default.
+    #[serde(default)]
+    pub brand: Option<String>,
 }
 
 /// Default timeline file name for an edit: `timeline-<16 hex>.json`, a stable
@@ -299,6 +326,36 @@ pub struct InspectVideoParams {
     pub rows: Option<u32>,
 }
 
+/// `fetch_broll` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FetchBrollParams {
+    /// What to show, in a few concrete English words ("city traffic at
+    /// night", "hands typing on laptop", "stack of cash"). Concrete nouns
+    /// find better footage than ideas ("success").
+    pub query: String,
+    /// How many results to download (1-6, default 3).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 6))]
+    pub count: Option<usize>,
+    /// `Portrait` (default, for 9:16 cutaways), `Landscape` or `Square`
+    /// (cards).
+    #[serde(default)]
+    pub orientation: broll::Orientation,
+    /// `Video` (default) or `Photo`.
+    #[serde(default)]
+    pub kind: broll::MediaKind,
+    /// `Pexels` or `Pixabay`; default the first with an API key set.
+    #[serde(default)]
+    pub provider: Option<broll::Provider>,
+    /// Download folder (default `broll/` next to `index_path`, else `./broll`).
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Index of the edit the footage is for; only sets the default folder.
+    #[serde(default)]
+    pub index_path: Option<String>,
+}
+
 /// `make_shorts` parameters.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -329,6 +386,24 @@ pub struct ShortsParams {
     /// Render quality (default standard; `draft` is fastest for a first look).
     #[serde(default)]
     pub quality: Quality,
+    /// A saved brand kit (name from `brand_kit`) or a kit JSON file: its
+    /// look replaces the house style (captions, font, colours, logo, sound,
+    /// grade, audio).
+    #[serde(default)]
+    pub brand: Option<String>,
+}
+
+/// `brand_kit` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrandKitParams {
+    /// Kit name (1-40 letters, digits, - or _). Omit to list saved kits.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The kit to save under `name` (replacing one of the same name). Omit
+    /// to read the kit `name`.
+    #[serde(default)]
+    pub kit: Option<detent_core::brand::BrandKit>,
 }
 
 /// One finished short.
@@ -421,6 +496,7 @@ pub fn make_shorts_blocking(
     if requests.is_empty() {
         notes.push("nothing to make: no moment fits the length limits".into());
     }
+    let brand = p.brand.as_deref().map(brands::load).transpose()?;
     let mut shorts = Vec::new();
     for (k, req) in requests.iter().enumerate() {
         let n = k + 1;
@@ -439,7 +515,10 @@ pub fn make_shorts_blocking(
             error: None,
         };
         let res = (|| -> anyhow::Result<()> {
-            let (edl, framing) = short_edl(&idx, req, &p.style)?;
+            let (mut edl, framing) = short_edl(&idx, req, &p.style)?;
+            if let Some(b) = &brand {
+                b.apply_over(&mut edl);
+            }
             r.framing = Some(framing);
             r.edl = Some(edl.clone());
             let solved = match EdlSolver::default().solve(&edl, &idx) {
@@ -735,6 +814,9 @@ pub struct AsrChoice {
     pub whisper_cli: Option<PathBuf>,
     /// Spoken language; auto-detected when `None` (English for `*.en` models).
     pub language: Option<String>,
+    /// Model to download when none is given; falls back to
+    /// `DETENT_WHISPER_SIZE`, then `base`.
+    pub model_size: Option<models::ModelSize>,
 }
 
 /// Picks a transcriber: transcript JSON → whisper model (native `whisper-rs`
@@ -785,7 +867,8 @@ fn auto_model(asr: &AsrChoice) -> Option<PathBuf> {
     {
         return None;
     }
-    let name = models::default_model_name(asr.language.as_deref());
+    let size = asr.model_size.unwrap_or_else(models::ModelSize::from_env);
+    let name = size.file_name(asr.language.as_deref());
     match models::ModelStore::from_env().ensure(name, &mut |l| eprintln!("detent: {l}")) {
         Ok(p) => Some(p),
         Err(e) => {
@@ -905,6 +988,7 @@ plus the index_path needed by the other tools."
                 whisper_model: p.options.whisper_model.map(PathBuf::from),
                 whisper_cli: None,
                 language: p.options.language,
+                model_size: p.options.model_size,
             })?;
             index_media_blocking(&state.ffmpeg, &path, &out_dir, transcriber.as_mut())
         })
@@ -1009,6 +1093,11 @@ On invalid input returns ALL issues as JSON pointers."
     ) -> CallToolResult {
         let res = tokio::task::spawn_blocking(move || -> Result<SolveResult, CallToolResult> {
             let idx = read_indexes(&p.index_path, &p.extra_index_paths).map_err(tool_error)?;
+            let mut p = p;
+            if let Some(b) = p.brand.as_deref() {
+                let kit = brands::load(b).map_err(|e| tool_error(format!("{e:#}")))?;
+                kit.apply(&mut p.edl);
+            }
             match EdlSolver::default().solve_sources(&p.edl, &idx) {
                 Ok(r) => {
                     let name = match &p.timeline_name {
@@ -1180,6 +1269,72 @@ quality=draft for a first pass."
     }
 
     #[tool(
+        name = "fetch_broll",
+        description = "Find and download stock B-roll (Pexels or Pixabay, free licences) for a spoken \
+idea, as local files to use in `inserts` (`Fullscreen` cutaways for videos, cards for photos). Returns \
+each file's path, size, duration, what it shows and a credit line. Needs PEXELS_API_KEY or \
+PIXABAY_API_KEY in the server's environment. Look at a result with inspect_video before using it, \
+and keep cutaways short (1.5-3 s) over speech that describes them."
+    )]
+    async fn fetch_broll(&self, Parameters(p): Parameters<FetchBrollParams>) -> CallToolResult {
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+            let q = broll::BrollQuery {
+                query: p.query,
+                count: p.count.unwrap_or(3),
+                orientation: p.orientation,
+                kind: p.kind,
+                provider: p.provider,
+            };
+            let dir = p
+                .output_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| broll::default_dir(p.index_path.as_deref()));
+            let items = broll::fetch(&q, &dir)?;
+            Ok(serde_json::json!({ "items": items }))
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => CallToolResult::success(vec![json_block(&v)]),
+            Ok(Err(e)) => tool_error(format!("fetch_broll failed: {e:#}")),
+            Err(e) => tool_error(format!("fetch_broll worker failed: {e}")),
+        }
+    }
+
+    #[tool(
+        name = "brand_kit",
+        description = "Save, read or list brand kits: a channel's look (caption style, font, \
+highlight colour, emoji, brand-word colours, logo, sound, grade, audio, pacing) to apply with \
+`brand` on solve_and_validate_edl or make_shorts. With `name` and `kit`: save it. With `name` only: \
+return it. With nothing: list the saved kits. Ask the user for their brand once and save it, \
+instead of repeating the settings in every edit."
+    )]
+    async fn brand_kit(&self, Parameters(p): Parameters<BrandKitParams>) -> CallToolResult {
+        let res = (|| -> anyhow::Result<serde_json::Value> {
+            match (p.name, p.kit) {
+                (Some(name), Some(kit)) => {
+                    // Re-validate as a whole (the schema checks shapes only).
+                    let kit =
+                        detent_core::brand::BrandKit::from_json(&serde_json::to_string(&kit)?)?;
+                    let path = brands::save(&name, &kit)?;
+                    Ok(serde_json::json!({ "saved": name, "path": path, "kits": brands::list() }))
+                }
+                (Some(name), None) => {
+                    Ok(serde_json::json!({ "name": name, "kit": brands::load(&name)? }))
+                }
+                (None, Some(_)) => anyhow::bail!("give the kit a `name` to save it"),
+                (None, None) => Ok(serde_json::json!({
+                    "kits": brands::list(),
+                    "folder": brands::brand_dir(),
+                })),
+            }
+        })();
+        match res {
+            Ok(v) => CallToolResult::success(vec![json_block(&v)]),
+            Err(e) => tool_error(format!("brand_kit failed: {e:#}")),
+        }
+    }
+
+    #[tool(
         name = "inspect_video",
         description = "Look at any video file, typically your own rendered edit: returns a \
 timestamped contact sheet of [start_ms, end_ms) (default the whole file) plus duration, size and \
@@ -1284,6 +1439,8 @@ mod tests {
             "check_campaign",
             "make_thumbnail",
             "inspect_video",
+            "fetch_broll",
+            "brand_kit",
             "make_shorts",
         ] {
             assert!(names.contains(&n.to_owned()), "missing {n}: {names:?}");

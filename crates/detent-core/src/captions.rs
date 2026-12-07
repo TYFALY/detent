@@ -279,6 +279,11 @@ pub struct AssExtras<'a> {
     pub chapters: &'a [ResolvedChapter],
     /// On-screen texts (independent of speech).
     pub texts: &'a [ResolvedText],
+    /// Font family for every caption, headline, chapter and text (must be
+    /// installed); the style's own font when `None`.
+    pub font: Option<&'a str>,
+    /// Colour of `highlight_words` (green when `None`).
+    pub highlight_color: Option<AccentColor>,
 }
 
 /// Renders blocks to a complete `.ass` document for a `width x height` canvas.
@@ -368,6 +373,25 @@ pub(crate) fn balance_lines(words: &[&str], max: usize) -> Vec<String> {
     }
 }
 
+/// The vertical band captions occupy, `(top, bottom)` in pixels of an
+/// `height`-pixel frame, for the tallest block a style draws (two lines, or
+/// one for the word-at-a-time styles). Used to keep stickers clear of them.
+pub fn caption_band(style: CaptionStyle, position: CaptionPosition, height: u32) -> (f64, f64) {
+    let h = f64::from(height);
+    let (size, lines) = match style {
+        CaptionStyle::BoldPop | CaptionStyle::Karaoke => (h * 0.045, 2.0),
+        CaptionStyle::Minimal => (h * 0.036, 2.0),
+        CaptionStyle::WordPunch => (h * 0.068, 1.0),
+        CaptionStyle::WordBounce => (h * 0.062, 1.0),
+    };
+    let tall = size * 1.25 * lines;
+    match position {
+        CaptionPosition::Lower => (h * 0.73 - tall, h * 0.73),
+        CaptionPosition::Center => (h * 0.5 - tall / 2.0, h * 0.5 + tall / 2.0),
+        CaptionPosition::Upper => (h * 0.12, h * 0.12 + tall),
+    }
+}
+
 /// Like [`to_ass`], plus a pinned headline and highlighted words.
 pub fn to_ass_with(
     blocks: &[CaptionBlock],
@@ -385,63 +409,67 @@ pub fn to_ass_with(
         CaptionPosition::Upper => (8, (h * 0.12).round()),
     };
     // Colours are &HAABBGGRR.
-    let (font, size, bold, primary, secondary, outline, shadow, outline_w, shadow_d) = match style {
-        CaptionStyle::BoldPop => (
-            "Arial Black",
-            h * 0.045,
-            -1,
-            "&H00FFFFFF",
-            "&H00FFFFFF",
-            "&H00000000",
-            "&H80000000",
-            h * 0.0055,
-            h * 0.002,
-        ),
-        CaptionStyle::Minimal => (
-            "Arial",
-            h * 0.036,
-            0,
-            "&H00FFFFFF",
-            "&H00FFFFFF",
-            "&H00202020",
-            "&H96000000",
-            h * 0.0015,
-            h * 0.0025,
-        ),
-        CaptionStyle::Karaoke => (
-            "Arial Black",
-            h * 0.045,
-            -1,
-            "&H0000E5FF",
-            "&H00FFFFFF",
-            "&H00000000",
-            "&H80000000",
-            h * 0.005,
-            h * 0.002,
-        ),
-        CaptionStyle::WordPunch => (
-            "Arial Black",
-            h * 0.068,
-            -1,
-            "&H00FFFFFF",
-            "&H00FFFFFF",
-            "&H00000000",
-            "&H78000000",
-            h * 0.010,
-            h * 0.0035,
-        ),
-        CaptionStyle::WordBounce => (
-            "Arial Black",
-            h * 0.062,
-            -1,
-            "&H0000E6FF",
-            "&H0000E6FF",
-            "&H00000000",
-            "&H64000000",
-            h * 0.0095,
-            h * 0.003,
-        ),
-    };
+    let (font_default, size, bold, primary, secondary, outline, shadow, outline_w, shadow_d) =
+        match style {
+            CaptionStyle::BoldPop => (
+                "Arial Black",
+                h * 0.045,
+                -1,
+                "&H00FFFFFF",
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H80000000",
+                h * 0.0055,
+                h * 0.002,
+            ),
+            CaptionStyle::Minimal => (
+                "Arial",
+                h * 0.036,
+                0,
+                "&H00FFFFFF",
+                "&H00FFFFFF",
+                "&H00202020",
+                "&H96000000",
+                h * 0.0015,
+                h * 0.0025,
+            ),
+            CaptionStyle::Karaoke => (
+                "Arial Black",
+                h * 0.045,
+                -1,
+                "&H0000E5FF",
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H80000000",
+                h * 0.005,
+                h * 0.002,
+            ),
+            CaptionStyle::WordPunch => (
+                "Arial Black",
+                h * 0.068,
+                -1,
+                "&H00FFFFFF",
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H78000000",
+                h * 0.010,
+                h * 0.0035,
+            ),
+            CaptionStyle::WordBounce => (
+                "Arial Black",
+                h * 0.062,
+                -1,
+                "&H0000E6FF",
+                "&H0000E6FF",
+                "&H00000000",
+                "&H64000000",
+                h * 0.0095,
+                h * 0.003,
+            ),
+        };
+    let font = extras.font.map(clean_font).filter(|f| !f.is_empty());
+    let heavy = font.as_deref().unwrap_or("Arial Black");
+    let font = font.as_deref().unwrap_or(font_default);
     let mut out = String::with_capacity(512 + blocks.len() * 96);
     out.push_str("[Script Info]\n; Generated by detent\nScriptType: v4.00+\n");
     out.push_str(&format!("PlayResX: {width}\nPlayResY: {height}\n"));
@@ -457,7 +485,7 @@ pub fn to_ass_with(
     // Headline: black text in an opaque white box (BorderStyle 3), top centre.
     out.pop();
     out.push_str(&format!(
-        "Style: Headline,Arial Black,{:.0},&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,{:.1},0,8,{m},{m},{:.0},1\n\n",
+        "Style: Headline,{heavy},{:.0},&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,{:.1},0,8,{m},{m},{:.0},1\n\n",
         h * 0.040,
         h * 0.011,
         h * 0.112,
@@ -466,7 +494,7 @@ pub fn to_ass_with(
     // Chapter label: yellow bold italic in the lower band, under the captions.
     out.pop();
     out.push_str(&format!(
-        "Style: Chapter,Arial Black,{:.0},&H0000E6FF,&H0000E6FF,&H00000000,&H78000000,-1,-1,0,0,100,100,0,0,1,{:.1},{:.1},2,{m},{m},{:.0},1\n\n",
+        "Style: Chapter,{heavy},{:.0},&H0000E6FF,&H0000E6FF,&H00000000,&H78000000,-1,-1,0,0,100,100,0,0,1,{:.1},{:.1},2,{m},{m},{:.0},1\n\n",
         h * 0.034,
         h * 0.0055,
         h * 0.002,
@@ -482,7 +510,7 @@ pub fn to_ass_with(
         ("TextYellow", "&H0000E6FF", "&H00000000", 1, h * 0.0062),
     ] {
         out.push_str(&format!(
-            "Style: {name},Arial Black,{:.0},{primary},{primary},{outline},&H78000000,-1,0,0,0,100,100,0,0,{border_style},{outline_w:.1},{:.1},8,{tm},{tm},0,1\n",
+            "Style: {name},{heavy},{:.0},{primary},{primary},{outline},&H78000000,-1,0,0,0,100,100,0,0,{border_style},{outline_w:.1},{:.1},8,{tm},{tm},0,1\n",
             h * 0.044,
             h * 0.0025,
         ));
@@ -532,7 +560,11 @@ pub fn to_ass_with(
             ));
         }
     }
-    let accents = Accents::new(extras.highlight_words, extras.word_colors);
+    let accents = Accents::new(
+        extras.highlight_words,
+        extras.word_colors,
+        extras.highlight_color.unwrap_or(AccentColor::Green),
+    );
     if matches!(style, CaptionStyle::WordBounce | CaptionStyle::WordPunch) {
         push_one_word(&mut out, blocks, style, &accents);
         return out;
@@ -580,13 +612,22 @@ pub fn to_ass_with(
     out
 }
 
+/// A font family name safe to put in an ASS style line.
+fn clean_font(f: &str) -> String {
+    f.chars()
+        .filter(|c| !matches!(c, ',' | '{' | '}' | '\\' | '\n' | '\r'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// Emphasis lookup: explicit `word_colors` win over `highlight_words` (green).
 struct Accents {
     colors: Vec<(String, &'static str)>,
 }
 
 impl Accents {
-    fn new(highlight: &[String], colors: &[WordColor]) -> Self {
+    fn new(highlight: &[String], colors: &[WordColor], highlight_color: AccentColor) -> Self {
         let mut v: Vec<(String, &'static str)> = colors
             .iter()
             .map(|c| (normalized(&c.word), c.color.ass()))
@@ -594,7 +635,7 @@ impl Accents {
         v.extend(
             highlight
                 .iter()
-                .map(|w| (normalized(w), AccentColor::Green.ass())),
+                .map(|w| (normalized(w), highlight_color.ass())),
         );
         v.retain(|(w, _)| !w.is_empty());
         Self { colors: v }
@@ -770,6 +811,8 @@ mod tests {
                 word_colors: &[],
                 chapters: &[],
                 texts: &[],
+                font: None,
+                highlight_color: None,
             },
         );
         assert!(doc.contains("Style: Headline,"));
@@ -796,6 +839,8 @@ mod tests {
                 word_colors: &[],
                 chapters: &[],
                 texts: &[],
+                font: None,
+                highlight_color: None,
             },
         );
         let head = doc.lines().find(|l| l.contains(",Headline,,")).unwrap();
@@ -879,6 +924,8 @@ mod tests {
                 word_colors: &colors,
                 chapters: &chapters,
                 texts: &[],
+                font: None,
+                highlight_color: None,
                 duration_us: 3_000_000,
                 ..AssExtras::default()
             },
