@@ -1463,3 +1463,82 @@ fn the_noise_floor_of_the_footage_reaches_the_timeline() {
     let t = EdlSolver::default().solve(&e, &idx).unwrap().timeline;
     assert_eq!(t.output.noise_floor_db, None);
 }
+
+#[test]
+fn split_stack_puts_captions_on_the_divider_for_two_people() {
+    use detent_core::edl::{CaptionPosition, OutputLayout};
+    use detent_core::index::ScanFace;
+    let mut idx = detent_core::testkit::synthetic_index(20_000, 3);
+    let mut e: SemanticEdl = serde_json::from_value(serde_json::json!({
+        "clips": [{ "start_ms": 1000, "end_ms": 12000, "hook_score": 0.5, "editorial_note": "" }],
+        "captions": { "style": "BoldPop" },
+        "output": { "layout": "SplitStack" }
+    }))
+    .unwrap();
+    assert_eq!(e.output.layout, OutputLayout::SplitStack);
+    let res = EdlSolver::default().solve(&e, &idx).unwrap();
+    let rows = res.timeline.segments[0].split.as_ref().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        res.timeline.captions.as_ref().unwrap().position,
+        CaptionPosition::Center
+    );
+    assert!(
+        res.report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "captions_on_divider")
+    );
+    // Upper is a deliberate choice: kept.
+    e.captions.as_mut().unwrap().position = CaptionPosition::Upper;
+    let res = EdlSolver::default().solve(&e, &idx).unwrap();
+    assert_eq!(
+        res.timeline.captions.as_ref().unwrap().position,
+        CaptionPosition::Upper
+    );
+    // Three people: the lower third is already on the lower divider.
+    let face = |cx: f32| ScanFace {
+        x: cx - 0.05,
+        y: 0.3,
+        w: 0.1,
+        h: 0.18,
+        talking: false,
+    };
+    for s in &mut idx.visual.speakers {
+        s.faces = vec![face(0.2), face(0.5), face(0.8)];
+    }
+    e.captions.as_mut().unwrap().position = CaptionPosition::Lower;
+    let res = EdlSolver::default().solve(&e, &idx).unwrap();
+    assert_eq!(res.timeline.segments[0].split.as_ref().unwrap().len(), 3);
+    assert_eq!(
+        res.timeline.captions.as_ref().unwrap().position,
+        CaptionPosition::Lower
+    );
+}
+
+#[test]
+fn a_split_stack_needs_two_or_three_rows_inside_the_source() {
+    let idx = detent_core::testkit::synthetic_index(20_000, 3);
+    let e: SemanticEdl = serde_json::from_value(serde_json::json!({
+        "clips": [{ "start_ms": 1000, "end_ms": 12000, "hook_score": 0.5, "editorial_note": "" }],
+        "output": { "layout": "SplitStack" }
+    }))
+    .unwrap();
+    let mut t = EdlSolver::default().solve(&e, &idx).unwrap().timeline;
+    assert!(t.verify().is_empty(), "{:?}", t.verify());
+    let row = t.segments[0].split.as_ref().unwrap()[0];
+    t.segments[0].split = Some(vec![row; 4]);
+    assert!(
+        t.verify().iter().any(|v| v.contains("4 rows")),
+        "{:?}",
+        t.verify()
+    );
+    let mut off = row;
+    off.x = 5_000.0;
+    t.segments[0].split = Some(vec![row, off]);
+    assert!(
+        t.verify().iter().any(|v| v.contains("outside source")),
+        "{:?}",
+        t.verify()
+    );
+}

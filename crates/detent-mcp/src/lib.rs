@@ -104,7 +104,7 @@ More craft: `captions.emoji: true` pops a matching emoji on key words (override 
 `output.audio_mix: VoiceClean` removes steady noise (hiss, hum, fans) at the level measured in the \
 footage; `VoiceStudio` also removes changing noise (keyboards, traffic) with a neural denoiser and \
 lowers room echo, at the cost of some colour in the voice: use it when the noise is the bigger problem. `output.layout: \
-SplitStack` stacks two people (left on top) for wide two-shot podcasts. B-roll: fetch_broll(query) \
+SplitStack` stacks two or three people (left on top) for wide podcast shots; captions go on the divider. B-roll: fetch_broll(query) \
 downloads stock clips or photos to use as `inserts` (needs a Pexels or Pixabay key); check them with \
 inspect_video first. Captions in another language or corrected wording: translate the digest phrases \
 and pass them as `caption_lines` [{start_ms, end_ms, text}] in source time (max 80 characters each). \

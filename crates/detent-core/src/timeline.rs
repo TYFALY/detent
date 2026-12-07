@@ -87,10 +87,11 @@ pub struct ResolvedSegment {
     /// Mid-tone gamma applied to this segment (1 = unchanged).
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub gamma: f64,
-    /// `SplitStack`: static crops (source pixels) for the top and bottom
-    /// halves. `None` renders the camera path full-frame.
+    /// `SplitStack`: one static crop (source pixels) per row, top to
+    /// bottom (2 or 3 rows, heights from [`crate::camera::split_rows`]).
+    /// `None` renders the camera path full-frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split: Option<[crate::camera::CropKeyframe; 2]>,
+    pub split: Option<Vec<crate::camera::CropKeyframe>>,
 }
 
 impl ResolvedSegment {
@@ -495,6 +496,25 @@ impl ResolvedTimeline {
             let (sw, sh) = (f64::from(src.width), f64::from(src.height));
             if !(0.25..=4.0).contains(&s.speed) {
                 v.push(format!("segment {i}: speed {} outside 0.25..=4", s.speed));
+            }
+            if let Some(rows) = &s.split {
+                if !(2..=3).contains(&rows.len()) {
+                    v.push(format!(
+                        "segment {i}: split stack has {} rows (2 or 3)",
+                        rows.len()
+                    ));
+                }
+                for (k, c) in rows.iter().enumerate() {
+                    if !(c.w > 0.0 && c.h > 0.0) {
+                        v.push(format!("segment {i} split row {k}: empty crop"));
+                    } else if c.x < -0.5
+                        || c.y < -0.5
+                        || c.x + c.w > sw + 0.5
+                        || c.y + c.h > sh + 0.5
+                    {
+                        v.push(format!("segment {i} split row {k}: crop outside source"));
+                    }
+                }
             }
             if !(0.5..=2.0).contains(&s.gamma) {
                 v.push(format!("segment {i}: gamma {} outside 0.5..=2", s.gamma));

@@ -828,10 +828,12 @@ pub enum OutputLayout {
     /// about 70% of a 9:16 frame instead of a thin strip. Best for cinematic
     /// trailers and gameplay where the action is near the centre.
     FitBlurTall,
-    /// Two people stacked: the left person in the top half, the right
-    /// person in the bottom half, a thin line between. For podcasts and
-    /// interviews filmed in one wide shot. Clips where two people are not
-    /// both in shot fall back to `Crop` with the clip's motion preset.
+    /// People stacked, left to right from the top, a thin line between:
+    /// two rows, or three when most of the clip shows three people clearly
+    /// apart. For podcasts and interviews filmed in one wide shot. With two
+    /// rows, `Lower` captions move onto the divider. Clips where two people
+    /// are not both in shot fall back to `Crop` with the clip's motion
+    /// preset.
     SplitStack,
 }
 

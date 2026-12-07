@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use crate::camera::{Framing, SegmentCamera, solve_segment};
 use crate::captions::{TimedWord, chunk};
 use crate::edl::{
-    CutSfx, Exposure, MIN_CLIP_MS, MotionPreset, OutputLayout, SemanticEdl, TransitionKind,
-    VideoTransitionKind,
+    CaptionPosition, CutSfx, Exposure, MIN_CLIP_MS, MotionPreset, OutputLayout, SemanticEdl,
+    TransitionKind, VideoTransitionKind,
 };
 use crate::error::{CoreError, Result, ValidationIssue};
 use crate::index::{MediaIndex, PauseKind};
@@ -818,7 +818,8 @@ impl EdlSolver {
                         framing.src_h,
                         us_to_ms(v.start_us),
                         us_to_ms(v.end_us),
-                        f64::from(out_w) / f64::from(even(f64::from(out_h) / 2.0)),
+                        out_w,
+                        out_h,
                     )
                 } else {
                     None
@@ -829,7 +830,7 @@ impl EdlSolver {
                     Level::Info,
                     "split_stack_single",
                     Some(i),
-                    "SplitStack found no stretch with two people clearly apart in this clip; it is shown as a normal crop".into(),
+                    "SplitStack found no stretch with two or three people clearly apart in this clip; it is shown as a normal crop".into(),
                 );
             }
             t_out += seg.output_len_us();
@@ -845,6 +846,27 @@ impl EdlSolver {
                 .as_deref()
                 .is_some_and(|h| !h.trim().is_empty())
             || !edl.chapters.is_empty();
+        // Two stacked people: the lower third is the bottom person's face,
+        // so Lower captions move onto the divider in the middle. (With
+        // three rows the lower third already sits on the lower divider.)
+        let two_row_us: i64 = segments
+            .iter()
+            .filter(|s| s.split.as_ref().is_some_and(|r| r.len() == 2))
+            .map(ResolvedSegment::output_len_us)
+            .sum();
+        let on_divider = edl
+            .captions
+            .as_ref()
+            .is_some_and(|c| c.position == CaptionPosition::Lower)
+            && two_row_us * 2 > duration_us;
+        if on_divider {
+            rep.diag(
+                Level::Info,
+                "captions_on_divider",
+                None,
+                "SplitStack with two people: Lower captions are placed on the divider between them (Center) so they do not cover the bottom face".into(),
+            );
+        }
         let captions = overlay.then(|| {
             let spec = edl.captions.clone().unwrap_or_default();
             let mut words = Vec::new();
@@ -905,7 +927,11 @@ impl EdlSolver {
                 font: spec.font.clone(),
                 highlight_color: spec.highlight_color,
                 style: spec.style,
-                position: spec.position,
+                position: if on_divider {
+                    CaptionPosition::Center
+                } else {
+                    spec.position
+                },
                 headline: edl
                     .headline
                     .as_deref()

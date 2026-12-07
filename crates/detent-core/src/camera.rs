@@ -563,42 +563,77 @@ fn dedupe_constant(mut ks: Vec<CropKeyframe>) -> Vec<CropKeyframe> {
     ks
 }
 
-/// The two static crops of a `SplitStack` frame for source range
-/// `[start_ms, end_ms)`: the leftmost and the rightmost face of the
-/// multi-person scans, each framed at `aspect` (width / height of one half)
-/// with the eyes in the upper part of the window. `None` when fewer than
-/// three scans show two people clearly apart.
+/// Row heights (even pixels, top to bottom) of a `SplitStack` picture
+/// `out_h` high with `rows` people; the last row takes the remainder.
+pub fn split_rows(out_h: u32, rows: usize) -> Vec<u32> {
+    let rows = rows.max(1);
+    let base = (out_h / rows as u32) / 2 * 2;
+    let mut v = vec![base; rows];
+    if let Some(last) = v.last_mut() {
+        *last = out_h - base * (rows as u32 - 1);
+    }
+    v
+}
+
+/// `SplitStack`: one static head-and-shoulders crop per person, left to
+/// right, for the clip `[start_ms, end_ms)` of an `out_w`×`out_h` output.
+/// Three crops when most scans with several faces show three people
+/// clearly apart, else two (the leftmost and rightmost face); `None` when
+/// fewer than three scans see two people.
 pub fn split_crops(
     index: &MediaIndex,
     src_w: f64,
     src_h: f64,
     start_ms: u64,
     end_ms: u64,
-    aspect: f64,
-) -> Option<[CropKeyframe; 2]> {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
+    out_w: u32,
+    out_h: u32,
+) -> Option<Vec<CropKeyframe>> {
+    let by_x = |a: &crate::index::ScanFace, b: &crate::index::ScanFace| {
+        a.center().0.total_cmp(&b.center().0)
+    };
+    let mut pairs: Vec<[crate::index::ScanFace; 2]> = Vec::new();
+    let mut trios: Vec<[crate::index::ScanFace; 3]> = Vec::new();
+    let mut multi = 0_usize;
     for s in index
         .visual
         .speakers
         .iter()
         .filter(|s| s.t_ms >= start_ms && s.t_ms < end_ms && s.faces.len() >= 2)
     {
-        let by_x = |a: &&crate::index::ScanFace, b: &&crate::index::ScanFace| {
-            a.center().0.total_cmp(&b.center().0)
-        };
-        let (Some(l), Some(r)) = (s.faces.iter().min_by(by_x), s.faces.iter().max_by(by_x)) else {
-            continue;
-        };
-        if r.center().0 - l.center().0 < 0.15 {
-            continue;
+        multi += 1;
+        let mut faces = s.faces.clone();
+        faces.sort_by(by_x);
+        let (l, r) = (faces[0], faces[faces.len() - 1]);
+        let (lx, rx) = (l.center().0, r.center().0);
+        if rx - lx >= 0.15 {
+            pairs.push([l, r]);
         }
-        left.push(*l);
-        right.push(*r);
+        // The inner face nearest the middle of the outer two.
+        let mid = (lx + rx) / 2.0;
+        if let Some(m) = faces[1..faces.len() - 1].iter().min_by(|a, b| {
+            (a.center().0 - mid)
+                .abs()
+                .total_cmp(&(b.center().0 - mid).abs())
+        }) && m.center().0 - lx >= 0.12
+            && rx - m.center().0 >= 0.12
+        {
+            trios.push([l, *m, r]);
+        }
     }
-    if left.len() < 3 {
+    let people: Vec<Vec<crate::index::ScanFace>> = if trios.len() >= 3 && trios.len() * 2 >= multi {
+        (0..3)
+            .map(|k| trios.iter().map(|t| t[k]).collect())
+            .collect()
+    } else if pairs.len() >= 3 {
+        (0..2)
+            .map(|k| pairs.iter().map(|t| t[k]).collect())
+            .collect()
+    } else {
         return None;
-    }
+    };
+    let row_h = split_rows(out_h, people.len())[0].max(2);
+    let aspect = f64::from(out_w) / f64::from(row_h);
     let median = |mut v: Vec<f64>| {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
@@ -622,7 +657,7 @@ pub fn split_crops(
             h,
         }
     };
-    Some([crop(&left), crop(&right)])
+    Some(people.iter().map(|p| crop(p)).collect())
 }
 
 #[cfg(test)]
@@ -811,18 +846,79 @@ mod tests {
     #[test]
     fn split_crops_frame_both_people() {
         let idx = crate::testkit::synthetic_index(20_000, 3);
-        let [top, bottom] = split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080.0 / 960.0).unwrap();
+        let rows = split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080, 1920).unwrap();
+        let [top, bottom] = rows[..] else {
+            panic!("expected two rows, got {}", rows.len());
+        };
         // Left person on top, right person below, both inside the frame.
         assert!(top.x + top.w / 2.0 < bottom.x + bottom.w / 2.0);
         for c in [top, bottom] {
-            assert!((c.w / c.h - 1.125).abs() < 1e-9);
+            assert!((c.w / c.h - 1080.0 / 960.0).abs() < 1e-9);
             assert!(c.x >= 0.0 && c.x + c.w <= 1920.0 + 1e-9);
             assert!(c.y >= 0.0 && c.y + c.h <= 1080.0 + 1e-9);
         }
         // No multi-person scans: no split.
         let mut one = idx.clone();
         one.visual.speakers.clear();
-        assert!(split_crops(&one, 1920.0, 1080.0, 0, 20_000, 1.125).is_none());
+        assert!(split_crops(&one, 1920.0, 1080.0, 0, 20_000, 1080, 1920).is_none());
+    }
+
+    #[test]
+    fn split_crops_take_three_rows_for_three_people() {
+        let face = |cx: f32| crate::index::ScanFace {
+            x: cx - 0.05,
+            y: 0.3,
+            w: 0.1,
+            h: 0.18,
+            talking: false,
+        };
+        let mut idx = crate::testkit::synthetic_index(20_000, 3);
+        for s in &mut idx.visual.speakers {
+            s.faces = vec![face(0.8), face(0.2), face(0.5)];
+        }
+        let rows = split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080, 1920).unwrap();
+        assert_eq!(rows.len(), 3);
+        let centers: Vec<f64> = rows.iter().map(|c| c.x + c.w / 2.0).collect();
+        assert!(
+            centers[0] < centers[1] && centers[1] < centers[2],
+            "{centers:?}"
+        );
+        let row_h = split_rows(1920, 3)[0];
+        for c in &rows {
+            assert!((c.w / c.h - 1080.0 / f64::from(row_h)).abs() < 1e-9);
+            assert!(c.x >= 0.0 && c.x + c.w <= 1920.0 + 1e-9);
+        }
+        // A third face in only a few scans (someone walking past): two rows.
+        for (k, s) in idx.visual.speakers.iter_mut().enumerate() {
+            if k % 4 != 0 {
+                s.faces = vec![face(0.2), face(0.8)];
+            }
+        }
+        assert_eq!(
+            split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080, 1920)
+                .unwrap()
+                .len(),
+            2
+        );
+        // Three faces bunched together are not three rows.
+        for s in &mut idx.visual.speakers {
+            s.faces = vec![face(0.2), face(0.27), face(0.8)];
+        }
+        assert_eq!(
+            split_crops(&idx, 1920.0, 1080.0, 0, 20_000, 1080, 1920)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn split_rows_fill_the_frame_with_even_heights() {
+        assert_eq!(split_rows(1920, 2), vec![960, 960]);
+        assert_eq!(split_rows(1920, 3), vec![640, 640, 640]);
+        assert_eq!(split_rows(1350, 3), vec![450, 450, 450]);
+        assert_eq!(split_rows(1080, 3), vec![360, 360, 360]);
+        assert_eq!(split_rows(1000, 3), vec![332, 332, 336]);
     }
 
     #[test]

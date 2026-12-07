@@ -334,10 +334,11 @@ fn segments(
             stmts.push(format!(
                 "[g{i}][p{i}]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1{conv}{post},setsar=1[v{i}]"
             ));
-        } else if let Some([top, bottom]) = &seg.split {
-            // SplitStack: two static crops stacked, a thin white line between.
+        } else if let Some(rows) = seg.split.as_deref().filter(|r| r.len() >= 2) {
+            // SplitStack: one static crop per person, stacked top to bottom
+            // with a thin white line between rows.
             let (rw, rh) = raster;
-            let th = rh / 2 / 2 * 2;
+            let heights = detent_core::camera::split_rows(rh, rows.len());
             let line = ((f64::from(rh) * 0.003).round() as u32 / 2 * 2).max(2);
             let crop = |k: &detent_core::camera::CropKeyframe, oh: u32| {
                 let w = (k.w as u32 / 2 * 2).max(2);
@@ -348,12 +349,25 @@ fn segments(
                     k.y.max(0.0)
                 )
             };
-            stmts.push(format!("{head},split=2[sa{i}][sb{i}]"));
-            stmts.push(format!("[sa{i}]{}[ta{i}]", crop(top, th)));
-            stmts.push(format!("[sb{i}]{}[tb{i}]", crop(bottom, rh - th)));
+            let n = rows.len();
+            let labels: String = (0..n).map(|k| format!("[s{i}_{k}]")).collect();
+            stmts.push(format!("{head},split={n}{labels}"));
+            let mut stacked = String::new();
+            for (k, (c, &h)) in rows.iter().zip(&heights).enumerate() {
+                stmts.push(format!("[s{i}_{k}]{}[t{i}_{k}]", crop(c, h)));
+                stacked.push_str(&format!("[t{i}_{k}]"));
+            }
+            let mut dividers = String::new();
+            let mut y = 0;
+            for &h in &heights[..n - 1] {
+                y += h;
+                dividers.push_str(&format!(
+                    ",drawbox=x=0:y={}:w=iw:h={line}:color=white@0.9:t=fill",
+                    y - line / 2
+                ));
+            }
             stmts.push(format!(
-                "[ta{i}][tb{i}]vstack=inputs=2,drawbox=x=0:y={}:w=iw:h={line}:color=white@0.9:t=fill{conv}{post},setsar=1[v{i}]",
-                th - line / 2
+                "{stacked}vstack=inputs={n}{dividers}{conv}{post},setsar=1[v{i}]"
             ));
         } else {
             stmts.push(format!("{head}{cam}{conv}{post},setsar=1[v{i}]"));
@@ -1111,21 +1125,39 @@ mod tests {
             w: 607.5,
             h: 540.0,
         };
-        t.segments[0].split = Some([k(100.0), k(1200.0)]);
+        t.segments[0].split = Some(vec![k(100.0), k(1200.0)]);
         let f = compile(&t, Encoder::Libx264, None).filter;
         let (w, h) = (t.output.width, t.output.height);
-        assert!(f.contains("split=2[sa0][sb0]"), "{f}");
+        assert!(f.contains("split=2[s0_0][s0_1]"), "{f}");
         assert!(
             f.contains(&format!(
-                "[sa0]crop=606:540:100:10,scale={w}:{}",
+                "[s0_0]crop=606:540:100:10,scale={w}:{}",
                 h / 2 / 2 * 2
             )),
             "{f}"
         );
-        assert!(f.contains("[sb0]crop=606:540:1200:10"), "{f}");
-        assert!(f.contains("[ta0][tb0]vstack=inputs=2,drawbox="), "{f}");
+        assert!(f.contains("[s0_1]crop=606:540:1200:10"), "{f}");
+        assert!(
+            f.contains(&format!(
+                "[t0_0][t0_1]vstack=inputs=2,drawbox=x=0:y={}:",
+                h / 2 / 2 * 2 - ((f64::from(h) * 0.003).round() as u32 / 2 * 2).max(2) / 2
+            )),
+            "{f}"
+        );
         // Other segments keep their camera.
-        assert!(!f.contains("[sa1]"), "{f}");
+        assert!(!f.contains("[s1_0]"), "{f}");
+        // Three people: three rows, two dividers, heights summing to the frame.
+        t.segments[0].split = Some(vec![k(10.0), k(650.0), k(1300.0)]);
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        let rows = detent_core::camera::split_rows(h, 3);
+        assert_eq!(rows.iter().sum::<u32>(), h);
+        assert!(f.contains("split=3[s0_0][s0_1][s0_2]"), "{f}");
+        assert!(
+            f.contains(&format!("[s0_2]crop=606:540:1300:10,scale={w}:{}", rows[2])),
+            "{f}"
+        );
+        assert!(f.contains("[t0_0][t0_1][t0_2]vstack=inputs=3"), "{f}");
+        assert_eq!(f.matches("color=white@0.9:t=fill").count(), 2, "{f}");
         assert!(t.needs_reframe());
     }
 

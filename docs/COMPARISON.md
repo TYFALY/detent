@@ -33,7 +33,7 @@ Ordered by how much each gap costs a new user.
 5. **Translation and dubbing** (Descript, CapCut). `caption_lines` takes translated lines at source times, so Claude can caption a clip in another language. Dubbed voices are out of scope for a local engine.
 6. **Voice cleanup** (Descript Studio Sound). `VoiceClean` removes steady noise with `afftdn` set from the file's measured noise floor; `VoiceStudio` adds RNNoise (a small neural denoiser, the one OBS uses) and an expander that lowers room echo between words. Measured on a test clip with pink noise, room echo and keyboard clicks, the gap between speech and the noise floor went from 29.8 dB (untouched) to 35.1 dB (`VoiceClean`) and 38.3 dB (`VoiceStudio`); on steady hiss alone, 33.8 dB to 36.2 dB and 52.4 dB. RNNoise also colours the voice a little, so it is the choice for bad audio, not for clean audio.
    *Still open:* Studio Sound rebuilds the voice with a generative model (removing echo inside words, not just between them, and evening out the mic sound); a local model of that quality would be a large download.
-7. **Layouts.** `SpeakerFollow` cuts between faces and `SplitStack` stacks two people from a wide shot. Three-person grids are not supported.
+7. **Layouts.** `SpeakerFollow` cuts between faces and `SplitStack` stacks two or three people from a wide shot. Four or more people, and people filmed by separate cameras in separate files, are not stacked.
 8. **Publishing and scheduling.** Out of scope; leave it to the platforms or to automation tools.
 
 ## Added in the latest round
