@@ -14,19 +14,20 @@ An honest comparison with OpusClip, Submagic, Vizard, Descript and CapCut, as of
 | Lag and freeze removal | Detects stream stalls three ways and cuts them out | None |
 | Thumbnails | `make_thumbnail`: picks the sharpest expressive frame with a big face, crops toward it and draws bold text beside it, with variants for A/B tests | Mostly separate tools; clippers export a cover frame at best |
 | Self-review | `inspect_video` lets Claude look at its own render and fix it before saying it's done | Not applicable |
+| Batch output | `make_shorts` makes several finished shorts in one call, each with its framing chosen from the footage, a cover and a contact sheet; one bad short doesn't stop the batch | Batch clipping is their core feature; detent now matches it locally |
 
 ## Where they are still better, and what to do about it
 
 Ordered by how much each gap costs a new user.
 
-1. **Setup.** They open in a browser. detent needs Rust, FFmpeg and a whisper model.
-   *Fix:* publish prebuilt release binaries (the CI already builds Linux, macOS and Windows), a Homebrew formula and a one-line installer. Download `ggml-base.en.bin` on first run when no transcript or model is given.
-2. **Transcription is automatic.** detent without a transcript only sees pauses.
-   *Fix:* bundle whisper (the `whisper` feature already links it natively) and download the model on first use, so `index_media` always gets words.
+1. **Setup.** They open in a browser. detent now installs with one command (prebuilt binaries for Linux, macOS and Windows with whisper built in, checksum-verified), downloads its speech model on first use, and `detent doctor` says what is missing. FFmpeg is still a separate install, and the binaries are not code-signed, so macOS and Windows may warn on first run.
+   *Next:* a Homebrew tap and a winget manifest that pull in FFmpeg too; signed binaries.
+2. **Transcription quality.** Solved for setup (see 1), but `base` is the default model for speed. Hosted tools use larger models.
+   *Next:* let `index_media` take `model: small|medium` and download that size on demand; use the GPU (Metal, CUDA) builds of whisper.cpp where available.
 3. **Stock B-roll and AI visuals.** OpusClip and Submagic fill B-roll spots from stock libraries. detent's `inserts` need files the user supplies.
    *Fix:* an optional `fetch_broll(query)` tool backed by Pexels or Pixabay (needs an API key), returning local files for `inserts`.
-4. **Active-speaker switching for podcasts.** Hosted tools cut the 9:16 crop between speakers.
-   *Fix:* detent already tracks per-face mouth movement (`lips_still_ms`). Expose a `SpeakerFollow` motion preset that targets the face whose mouth is moving, with the existing spring and hysteresis.
+4. **Active-speaker switching.** Now covered by `SpeakerFollow`. It cuts between faces; hosted tools also offer a split-screen layout with both speakers stacked.
+   *Next:* a `SplitStack` layout for two-person shots.
 5. **Caption extras.** Auto emoji, animated stickers and per-word sound effects (Submagic).
    *Fix:* an `emoji` caption option mapping keywords to emoji (rendered with an emoji font through libass), plus SFX on `word_colors` words.
 6. **Translation and dubbing** (Descript, CapCut). Out of scope for a local engine, but captions in a second language are reachable: let Claude translate the caption blocks and pass them back as a caption track.
@@ -36,6 +37,13 @@ Ordered by how much each gap costs a new user.
 9. **Publishing and scheduling.** Out of scope; leave it to the platforms or to automation tools.
 
 ## Added in this round
+
+- One-step install: `install.sh` / `install.ps1` download a release archive and verify its SHA-256; `.github/workflows/release.yml` builds Linux x64/ARM64, macOS ARM64 and Windows x64 with whisper built in on every `v*` tag.
+- Automatic speech model: the first index without a transcript downloads `ggml-base.en.bin` (or `ggml-base.bin`), checks the file's GGML header and size, and caches it.
+- `detent doctor`: checks FFmpeg, libass, encoders, speech recognition and the face detector, and prints the fix for each problem.
+- `SpeakerFollow`: crops on whoever is talking in a multi-person shot, using per-face mouth movement recorded while indexing.
+- `make_shorts` / `detent shorts`: a batch of finished shorts with one house style and footage-aware framing.
+- Fix: a two-person wide shot (small faces) was classified as a facecam inset, so the crop stopped following anyone.
 
 - `make_thumbnail` / `detent thumbnail`: frame ranking (face size, vocal reaction, exposure, distance from cuts and freezes), Laplacian sharpness, face-aware crop, text on the empty side, accent highlights, `Stroke` or `Boxed` text, 16:9, 9:16 and 1:1, up to 4 variants, plus `alternatives` to re-run with `at_ms`.
 - `inspect_video`: Claude sees its rendered output.

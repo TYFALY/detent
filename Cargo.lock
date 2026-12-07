@@ -508,6 +508,7 @@ dependencies = [
  "detent-mcp",
  "detent-renderer",
  "schemars",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

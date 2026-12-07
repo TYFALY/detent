@@ -1,6 +1,7 @@
 //! `detent` — index, find moments, solve, render, serve MCP, benchmark.
 
 mod bench;
+mod doctor;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -211,6 +212,9 @@ enum Cmd {
         #[arg(value_enum, default_value_t = SchemaArg::Edl)]
         which: SchemaArg,
     },
+    /// Check FFmpeg, captions, encoders, speech recognition and the face
+    /// detector, and say how to fix anything missing.
+    Doctor,
     /// List FFmpeg encoders that actually work on this machine.
     Encoders,
     /// Run the reproducible benchmark suite and print a Markdown table.
@@ -473,6 +477,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&s)?);
             Ok(())
         }
+        Cmd::Doctor => doctor::run(),
         Cmd::Encoders => {
             let info = detent_renderer::FfmpegInfo::probe(Tools::default())?;
             println!(

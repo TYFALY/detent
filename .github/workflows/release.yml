@@ -1,0 +1,112 @@
+name: Release
+
+# Builds `detent` with speech recognition built in (the `whisper` feature) for
+# Linux, macOS and Windows, and attaches the archives plus SHA-256 sums to a
+# GitHub release. Push a tag such as v0.2.0, or run it by hand to get the
+# archives as workflow artifacts without publishing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      # whisper-rs builds whisper.cpp with CMake and generates bindings with libclang.
+      - name: Build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      - name: Build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+      - name: Build
+        if: runner.os != 'Windows'
+        run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
+        env:
+          # The runner ships MSVC, CMake and LLVM (libclang for bindgen).
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      - name: Smoke test
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/detent
+          "$bin" --version
+          "$bin" schema edl > /dev/null
+      - name: Package
+        id: pkg
+        shell: bash
+        run: |
+          # No version in the name, so .../releases/latest/download/<name> is stable.
+          name="detent-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          if [ "${{ runner.os }}" = "Windows" ]; then exe=detent.exe; else exe=detent; fi
+          cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            file="$name.zip"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            file="$name.tar.gz"
+          fi
+          if command -v sha256sum > /dev/null; then sha256sum "$file" > "$file.sha256"; else shasum -a 256 "$file" > "$file.sha256"; fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/${{ steps.pkg.outputs.file }}
+            dist/${{ steps.pkg.outputs.file }}.sha256
+
+  publish:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*
+            install.sh
+            install.ps1

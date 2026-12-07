@@ -42,7 +42,14 @@ impl WhisperTranscriber {
     /// Loads a ggml model (e.g. `ggml-base.en.bin`). `language = None` auto-detects.
     pub fn new(model: &Path, language: Option<String>) -> Result<Self> {
         let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-            .map_err(|e| IndexError::Transcriber(format!("loading {}: {e}", model.display())))?;
+            .map_err(|e| {
+                IndexError::Transcriber(format!(
+                    "loading {}: {e}. The file is damaged or not a whisper.cpp GGML model: \
+                     delete it (detent downloads its default model again) or point \
+                     DETENT_WHISPER_MODEL at another one",
+                    model.display()
+                ))
+            })?;
         let state = ctx
             .create_state()
             .map_err(|e| IndexError::Transcriber(e.to_string()))?;

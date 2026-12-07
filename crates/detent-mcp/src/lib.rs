@@ -21,6 +21,8 @@
 //!   framing chosen from the footage, a cover thumbnail and a contact sheet
 //!   for each.
 
+pub mod models;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,7 +33,7 @@ use detent_core::{CoreError, EdlSolver, MediaIndex, ResolvedTimeline, SemanticEd
 use detent_indexer::ffmpeg::FfmpegTools;
 use detent_indexer::{
     IndexOptions, IndexStats, NoTranscript, SaliencyTracker, StaticTranscript, SubjectDetector,
-    Transcriber, WhisperCli, WhisperCliConfig,
+    Transcriber,
 };
 use detent_renderer::{
     Encoder, EncoderChoice, Quality, RenderMetrics, RenderMode, RenderOptions, Renderer, Tools,
@@ -746,9 +748,14 @@ pub fn make_transcriber(asr: AsrChoice) -> anyhow::Result<Box<dyn Transcriber>> 
     }
     let model = asr
         .whisper_model
+        .clone()
         .or_else(|| std::env::var_os("DETENT_WHISPER_MODEL").map(PathBuf::from));
-    let Some(model) = model else {
-        return Ok(Box::new(NoTranscript));
+    let model = match model {
+        Some(m) => m,
+        None => match auto_model(&asr) {
+            Some(m) => m,
+            None => return Ok(Box::new(NoTranscript)),
+        },
     };
     #[cfg(feature = "whisper")]
     {
@@ -760,12 +767,31 @@ pub fn make_transcriber(asr: AsrChoice) -> anyhow::Result<Box<dyn Transcriber>> 
     }
     #[cfg(not(feature = "whisper"))]
     {
-        let mut cfg = WhisperCliConfig::new(model);
+        let mut cfg = detent_indexer::WhisperCliConfig::new(model);
         if let Some(bin) = asr.whisper_cli {
             cfg.binary = bin;
         }
         cfg.language = asr.language;
-        Ok(Box::new(WhisperCli::new(cfg)?))
+        Ok(Box::new(detent_indexer::WhisperCli::new(cfg)?))
+    }
+}
+
+/// The default whisper model, downloaded on first use, when nothing else was
+/// configured and this build can transcribe. A failed download is reported
+/// on stderr and indexing goes on without words.
+fn auto_model(asr: &AsrChoice) -> Option<PathBuf> {
+    if !models::auto_download_enabled()
+        || !models::asr_backend_available(asr.whisper_cli.as_deref())
+    {
+        return None;
+    }
+    let name = models::default_model_name(asr.language.as_deref());
+    match models::ModelStore::from_env().ensure(name, &mut |l| eprintln!("detent: {l}")) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("detent: indexing without speech recognition: {e:#}");
+            None
+        }
     }
 }
 

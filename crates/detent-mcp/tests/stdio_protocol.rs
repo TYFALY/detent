@@ -17,6 +17,8 @@ struct Client {
 impl Client {
     fn start() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_detent-mcp"))
+            // Never fetch a speech model from a test.
+            .env("DETENT_AUTO_MODEL", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

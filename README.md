@@ -32,6 +32,7 @@ detent: 5 cuts snapped into breath gaps, 0 inside words, dead air removed,
 | Cut "um" and "uh" | `tighten.remove_fillers` cuts hesitation sounds the transcript marks (um, uh, er, hmm), including one that opens a clip, without clipping the words around it; on-screen text and inserts stay on the moment you placed them |
 | Seamless conversation cuts | Automatic J/L-cuts (150-300 ms): the audio cut moves when both sides have a pause, the picture cut moves when only one side does or when no face is on screen, plus 15-25 ms equal-power crossfades on every splice. They also work into and out of slow-mo clips and clips from files with no sound |
 | No flash frames | Cuts within 150 ms of a camera change move onto it exactly |
+| Podcasts with two or more people | `SpeakerFollow` crops onto whoever is talking and cuts to the other face when they take over (each face's mouth movement is tracked while indexing; a switch needs two confirming scans and every shot holds at least 1.5 s, so a cough or an "mm-hm" does not flip the camera). A two-person wide shot is never mistaken for a small facecam |
 | Pattern interrupts | `SpringPunchIn` zooms (1.06-1.15x) land just before vocal emphasis peaks with a critically damped spring: no overshoot, no jitter |
 | Open with motion | `opening_pop`: 100% → 108% smoothstep scale-in over the first 0.4 s |
 | 3-second hook banner | `headline` plus `headline_duration_ms: 3000`; a white box pinned at the top |
@@ -48,11 +49,12 @@ detent: 5 cuts snapped into breath gaps, 0 inside words, dead air removed,
 | Slow-mo replays | `speed` from 0.25x to 4x per clip, with pitch-kept audio: repeat the payoff at 0.5x right after it plays |
 | Dark footage, progress bar, logo | `output.exposure: Auto` lifts only the dark clips (measured per second while indexing); `output.progress_bar` draws a filling bar; `logo` places a watermark |
 | Upload limits | `--max-size-mb 9.5` (Instagram's web uploader rejects files over 10 MB): the bitrate is computed from the length and the encode is redone lower if the file still comes out too big |
+| Five shorts in one call | `detent shorts` / `make_shorts` turns a list of moments (or the top-ranked ones) into finished shorts with one house style: dead air and fillers cut, captions, a 3-second headline, `MobilePop`, voice at -14 LUFS, and framing picked from the footage (`SpeakerFollow` for two people, a punch-in crop for one, the full frame over a blur for screens and facecams). Each short also gets a 9:16 cover and a contact sheet to review |
 | Thumbnails that get clicked | `detent thumbnail` / `make_thumbnail` ranks frames by face size, vocal reaction and exposure, skips shot changes and frozen frames, keeps the sharpest (Laplacian variance), zooms toward the face, puts 2-5 huge words on the empty side with an accent-coloured keyword, and makes up to 4 variants for YouTube's A/B test. 16:9, 9:16 covers or 1:1 |
 | Claude checks its own work | `inspect_video` returns a timestamped contact sheet of the rendered file, so the model looks at framing, captions and text before calling the edit done |
 | Campaign rules | `detent check rules.json` tests the edit, the file and the caption against a paid campaign's rules (approved caption lines word for word, allowed hashtags and mentions, banned words on screen, no music, official footage only, 9:16, size) and prints the steps only a person can do |
 
-Everything runs on your machine with FFmpeg, local whisper.cpp and a face detector built into the binary. Hardware encoding (NVENC, VideoToolbox, VA-API) is detected and verified automatically.
+Everything runs on your machine with FFmpeg, whisper.cpp and a face detector built into the binary. The speech model downloads itself the first time you index a file. Hardware encoding (NVENC, VideoToolbox, VA-API) is detected and verified automatically.
 
 How detent compares with OpusClip, Submagic, Vizard, Descript and CapCut, and what is still missing: [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -98,12 +100,49 @@ flowchart LR
 | `detent-core` | `MediaIndex`, `SemanticEdl` schema, streaming DSP, spring camera, caption chunker, `EdlSolver`, `ResolvedTimeline` + invariant checker | none (pure) |
 | `detent-indexer` | Decoder traits, FFmpeg streaming decoders, shot detection, face detection (pure Rust) with saliency fallback, freeze and timestamp-gap detection, contact sheets, `whisper` / `onnx` adapters | FFmpeg child processes |
 | `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview | FFmpeg child processes |
-| `detent-mcp` | `rmcp` stdio server with eight tools | stdio |
-| `detent-cli` | `detent index · moments · solve · render · thumbnail · check · mcp · schema · encoders · bench` | filesystem |
+| `detent-mcp` | `rmcp` stdio server with nine tools; first-run speech-model download | stdio |
+| `detent-cli` | `detent index · moments · solve · render · shorts · thumbnail · check · doctor · mcp · schema · encoders · bench` | filesystem |
 
 ## Quick start
 
-Requires Rust ≥ 1.91 and FFmpeg/ffprobe on `PATH` (or set `DETENT_FFMPEG` / `DETENT_FFPROBE`).
+### Install
+
+Prebuilt binaries for Linux (x64, ARM64), macOS (Apple Silicon) and Windows (x64) come with speech recognition built in. On Linux and macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TYFALY/detent/main/install.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/TYFALY/detent/main/install.ps1 | iex"
+```
+
+The scripts check the release's SHA-256 before installing. detent also needs FFmpeg (`brew install ffmpeg`, `sudo apt install ffmpeg` or `winget install Gyan.FFmpeg`). Then check the machine:
+
+```bash
+detent doctor
+```
+
+```text
+[ok  ] ffmpeg: version 6
+[ok  ] H.264 encoders: libx264
+[ok  ] ffprobe: found
+[ok  ] captions: libass (ass filter) available
+[ok  ] speech: built in; the model (~150 MB) downloads to ~/.cache/detent/models on the first index
+[ok  ] face detector: built in
+```
+
+The first `detent index` (or `index_media`) without a transcript downloads whisper.cpp's `ggml-base.en.bin` (or the multilingual `ggml-base.bin` when `language` isn't English) into the cache folder and reuses it after that. `DETENT_WHISPER_MODEL` picks another model, `DETENT_MODEL_DIR` moves the cache, and `DETENT_AUTO_MODEL=0` turns the download off.
+
+### From source
+
+Requires Rust ≥ 1.91 and FFmpeg/ffprobe on `PATH` (or set `DETENT_FFMPEG` / `DETENT_FFPROBE`). For built-in speech recognition, add `--features whisper` (needs CMake, a C++ compiler and libclang):
+
+```bash
+cargo install --path crates/detent-cli --features whisper
+```
 
 ### Without ML models
 
@@ -129,7 +168,7 @@ detent render talk.mp4.detent/timeline.json -o short.mp4 --preview
 
 ### With local ML models (no C++ toolchain needed)
 
-1. **Speech.** Download a prebuilt `whisper-cli` from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases) and a ggml model such as `ggml-base.en.bin`.
+1. **Speech.** Release binaries and `--features whisper` builds transcribe on their own (see *Install*). Otherwise download a prebuilt `whisper-cli` from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases); with `whisper-cli` on `PATH` the model is downloaded for you, or set `DETENT_WHISPER_MODEL` to a ggml model you already have.
 2. **Faces (optional).** Faces are detected out of the box. To run the same model through ONNX Runtime instead (for example with a GPU provider), build with `--features onnx` and download [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) 1.24+ and `version-RFB-320.onnx`.
 3. Point detent at them:
 
@@ -177,6 +216,28 @@ Every window that starts and ends on a sentence or pause boundary is scored. Eac
 ```
 
 `-k "glove case"` ranks windows that say a word or phrase first (repeatable); `--json` or `-o moments.json` gives the full text. Over MCP, `find_moments` also takes `within_ms` and `exclude_ms` (the ranges already used), so asking for "10 more" never repeats a clip. Without a transcript the boundaries come from pauses, and the wording signals stay neutral.
+
+### Many shorts at once
+
+```bash
+detent shorts talk.mp4.detent/index.json -n 5
+```
+
+Without a plan, `detent shorts` takes the top-ranked moments. With `--plan plan.json` you choose the ranges, headlines and cover words yourself (or Claude does, through `make_shorts`), and `style` changes the look for the whole batch (`detent schema shorts`):
+
+```json
+{ "shorts": [
+    { "start_ms": 14300, "end_ms": 22000, "headline": "I tested 100 videos", "highlight_words": ["insane"], "thumbnail_text": "views doubled", "hook_score": 0.9 },
+    { "start_ms": 0, "end_ms": 13300, "headline": "the mistake everyone makes", "highlight_words": ["mistake"], "thumbnail_text": "stop doing this" }
+  ],
+  "style": { "progress_bar": true } }
+```
+
+Each short gets `short-N.mp4`, its EDL `short-N.json`, a cover `short-N.jpg` and a contact sheet `short-N-sheet.jpg`. A short that fails validation is reported and the rest are still made. Real output on a two-person test video, where the framing was picked from the footage:
+
+```text
+short 1: docpod/short-1.mp4 (8.4s, two or more people in shot: the crop cuts to whoever talks)
+```
 
 ### Thumbnails
 
@@ -243,6 +304,7 @@ For Claude Desktop, add this to `claude_desktop_config.json`:
 | `check_campaign` | `rules_path`, optional `timeline_path`, `video_path`, `caption` | pass / fail / skipped per rule, plus the manual reminders |
 | `make_thumbnail` | `index_path`, optional `output_path`, `spec` (`text`, `highlight_words`, `accent`, `aspect`, `at_ms`, `within_ms`, `text_position`, `text_style`, `face_zoom`, `variants`) | the thumbnails as images, the chosen frame times with reasons, and `alternatives` to pass as `at_ms` |
 | `inspect_video` | `path`, optional `start_ms`, `end_ms`, grid size | a timestamped contact sheet of any video (your render) plus its duration, size and frame rate |
+| `make_shorts` | `index_path`, optional `shorts` (`start_ms`, `end_ms`, `headline`, `highlight_words`, `thumbnail_text`, `hook_score`), or `count`/`min_ms`/`max_ms` to use the top moments, `style`, `output_dir`, `quality` | per short: the video, its EDL and timeline, the framing chosen and why, the cover and a contact sheet to check; failures are listed per short |
 
 The digest is sized by `DigestLimits`, so a two-hour file costs the model about as many tokens as its transcript.
 
@@ -276,7 +338,7 @@ The digest is sized by `DigestLimits`, so a two-hour file costs the model about 
 }
 ```
 
-Motion presets are `None`, `SpringPunchIn`, `SmoothTrackSubject` and `SlowCreep`. Audio transitions are `Hard`, `AutoJCut` and `AutoLCut` (offset 150–300 ms); video transitions are `Cut` (default) and `Flash`. Caption styles are `BoldPop`, `Minimal`, `Karaoke`, `WordBounce` and `WordPunch`; `word_colors` takes `Red`, `Yellow`, `Green`, `Blue`, `Orange` or `Pink` and overrides the green of `highlight_words`. Inserts are PNG, JPEG or WebP images or MP4, MOV, WebM or MKV clips (played muted from their start, looping if short), placed as cards `Upper` (default), `Center` or `Lower` (scaled to fit 80% of the width and 32% of the height) or as a `Fullscreen` cutaway. `sound.cut_sfx` is `None`, `Whoosh` or `Click`, `pop_sfx` is `None` or `Pop`; the effects are generated by FFmpeg, so no sample files are needed. Music must be a track you have the rights to. The headline and chapters render with or without `captions`. `output.layout` is `Crop` (camera crops a 9:16 window; for talking heads), `FitBlur` (the full 16:9 frame over a blurred fill; for screen, gameplay and reaction footage, where cropping would discard the content) or `FitBlurTall` (a taller 4:5 window over the blur, for action near the centre).
+Motion presets are `None`, `SpringPunchIn`, `SmoothTrackSubject`, `SlowCreep` and `SpeakerFollow` (cuts between faces as the speaker changes; use it with `Crop` on podcasts and interviews). Audio transitions are `Hard`, `AutoJCut` and `AutoLCut` (offset 150–300 ms); video transitions are `Cut` (default) and `Flash`. Caption styles are `BoldPop`, `Minimal`, `Karaoke`, `WordBounce` and `WordPunch`; `word_colors` takes `Red`, `Yellow`, `Green`, `Blue`, `Orange` or `Pink` and overrides the green of `highlight_words`. Inserts are PNG, JPEG or WebP images or MP4, MOV, WebM or MKV clips (played muted from their start, looping if short), placed as cards `Upper` (default), `Center` or `Lower` (scaled to fit 80% of the width and 32% of the height) or as a `Fullscreen` cutaway. `sound.cut_sfx` is `None`, `Whoosh` or `Click`, `pop_sfx` is `None` or `Pop`; the effects are generated by FFmpeg, so no sample files are needed. Music must be a track you have the rights to. The headline and chapters render with or without `captions`. `output.layout` is `Crop` (camera crops a 9:16 window; for talking heads), `FitBlur` (the full 16:9 frame over a blurred fill; for screen, gameplay and reaction footage, where cropping would discard the content) or `FitBlurTall` (a taller 4:5 window over the blur, for action near the centre).
 
 Clips take an optional `source` (which indexed file; default 0) and `speed` (0.25–4, default 1; audio is time-stretched with `atempo`, pitch kept). `texts` entries show a line from `offset_ms` into `clip` for `duration_ms`, or until the end of `end_clip` (default: the same clip), at `Upper` (default), `Center` or `Lower`, styled `Bold` (white, heavy stroke, pops in), `Boxed` (black on white) or `Yellow`; a newline breaks the line. `drop_freezes` (default `true`) cuts frozen-picture stretches out of clips; with `false` the solver only warns. `output.exposure` is `None`, `Lift` (gamma 1.25 everywhere) or `Auto` (gamma up to 1.45 on clips whose mean luma is under 0.36). `output.progress_bar` adds a yellow bar along the bottom; `logo` takes an image `path`, a `placement` (`TopCenter`, `TopLeft`, `TopRight`, `BottomCenter`) and `width_pct` (10–60, default 28). The output raster and frame rate come from source 0; segments from other frame rates or speeds are retimed onto that clock with the frame count rounded on the cumulative output clock, so the total never drifts by more than half a frame.
 
@@ -421,7 +483,7 @@ cargo test --workspace
 | `detent-core` property tests | spring: no overshoot, target-hull containment, monotone tracking; camera: bounded crops and exact aspect; RDP error bound; captions: order, size and weak-ending rules; **solver**: every invariant above for random indices/EDLs (5 frame rates, any aspect, ± transcript/audio), bounded cut movement, determinism |
 | `detent-indexer` | ffprobe parsing (rotation, cover art, NTSC rates), shot detector, saliency tracking (follows one of two people instead of the gap between them, and switches exactly once when the other starts moving), face tracking (a waving hand never pulls the camera off the face, one-scan false positives are ignored, a missed face holds then falls back to saliency, face-free stretches are recorded), freeze detection (picture repeats and frame-timestamp gaps, including a stall inside a still shot), **real photos** through the built-in detector (gated on `DETENT_FACE_IMAGES`), chunked ASR windowing, contact sheets, dissolve and fade-through-black detection (and no false hits on drift or slow pans); **FFmpeg integration**: a synthetic MP4 is cut at exactly frame 75 and its silent gap is found within 50 ms; a real `xfade` dissolve and `fadeblack` are each found once; **native whisper** transcribes synthesised speech (gated on `DETENT_WHISPER_MODEL`) |
 | `detent-renderer` | encoder discovery parsing, filtergraph golden tests, hinge-expression property test; **end-to-end**: index → solve (punch-in, tracking, L-cut, captions) → render has **exactly** the solved frame count, with audio within 50 ms of video; stream-copy preview; tampered timelines rejected; **batched rendering** (1 and 3 segments per process) gives the same frame count and A/V length as a single pass |
-| `detent-mcp` | spawns the real binary and speaks JSON-RPC over stdio: initialize, tools/list, a hallucinated field rejected, index → validation issues → solve (two edits keep separate timelines; a path-escaping `timeline_name` is refused) → render → inspect → inspect the render → two 9:16 thumbnail variants |
+| `detent-mcp` | spawns the real binary and speaks JSON-RPC over stdio: initialize, tools/list, a hallucinated field rejected, index → validation issues → solve (two edits keep separate timelines; a path-escaping `timeline_name` is refused) → render → inspect → inspect the render → two 9:16 thumbnail variants → a `make_shorts` batch where one short fails validation and the other is still rendered |
 
 Tests that need FFmpeg skip with a message when it is not installed. CI runs `fmt`, `clippy -D warnings`, tests on Linux (with FFmpeg), macOS and Windows, a one-shot run of every benchmark, a Linux job that compiles the `whisper` and `onnx` adapters, and Windows MSVC and MinGW jobs that build `whisper` (the MinGW job also links and runs the native whisper test).
 
