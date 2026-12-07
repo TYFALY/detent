@@ -1029,6 +1029,17 @@ impl EdlSolver {
                 has_audio: ix.source.audio.is_some(),
             }
         };
+        // The noisiest source that is heard sets the denoiser.
+        let mut heard: Vec<usize> = segments.iter().map(|s| s.source).collect();
+        heard.sort_unstable();
+        heard.dedup();
+        let noise_floor_db = heard
+            .into_iter()
+            .filter_map(|i| indexes.get(i))
+            .filter(|ix| ix.source.audio.is_some() && ix.audio.noise_floor_dbfs.is_finite())
+            .map(|ix| ix.audio.noise_floor_dbfs)
+            .reduce(f32::max)
+            .map(|f| f.round().clamp(-120.0, 0.0) as i16);
         let timeline = ResolvedTimeline {
             version: TIMELINE_VERSION,
             source: timeline_source(&indexes[0]),
@@ -1042,6 +1053,7 @@ impl EdlSolver {
                 audio_mix: edl.output.audio_mix,
                 opening_pop: edl.output.opening_pop,
                 progress_bar: edl.output.progress_bar,
+                noise_floor_db,
             },
             segments,
             splices,

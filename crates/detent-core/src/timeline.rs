@@ -240,6 +240,10 @@ pub struct OutputFormat {
     /// Draw a progress bar along the bottom edge.
     #[serde(default)]
     pub progress_bar: bool,
+    /// Background noise of the noisiest source used (dBFS, from the index),
+    /// so noise reduction can be set to the footage.
+    #[serde(default)]
+    pub noise_floor_db: Option<i16>,
 }
 
 /// Resolved composition.

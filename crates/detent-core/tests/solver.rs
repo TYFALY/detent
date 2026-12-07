@@ -1450,3 +1450,16 @@ fn bad_sources_speeds_and_texts_are_reported() {
         assert!(paths.contains(&p), "missing {p}: {paths:?}");
     }
 }
+
+#[test]
+fn the_noise_floor_of_the_footage_reaches_the_timeline() {
+    let mut idx = talk();
+    idx.audio.noise_floor_dbfs = -51.4;
+    let e = edl(vec![clip(900, 2_300)]);
+    let t = EdlSolver::default().solve(&e, &idx).unwrap().timeline;
+    assert_eq!(t.output.noise_floor_db, Some(-51));
+    // No audio stream: nothing to denoise.
+    idx.source.audio = None;
+    let t = EdlSolver::default().solve(&e, &idx).unwrap().timeline;
+    assert_eq!(t.output.noise_floor_db, None);
+}

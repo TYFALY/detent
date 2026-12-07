@@ -101,7 +101,9 @@ Brand: if the user has a channel look, save it once with brand_kit(name, kit) (c
 `brand: name` to solve_and_validate_edl and make_shorts; brand_kit() lists saved kits.
 More craft: `captions.emoji: true` pops a matching emoji on key words (override with `emoji_words`; \
 `sound.emoji_sfx: Pop` adds a pop, `sound.keyword_sfx: Ding` dings on `word_colors` words). \
-`output.audio_mix: VoiceClean` denoises rough audio (laptop mics, noisy rooms). `output.layout: \
+`output.audio_mix: VoiceClean` removes steady noise (hiss, hum, fans) at the level measured in the \
+footage; `VoiceStudio` also removes changing noise (keyboards, traffic) with a neural denoiser and \
+lowers room echo, at the cost of some colour in the voice: use it when the noise is the bigger problem. `output.layout: \
 SplitStack` stacks two people (left on top) for wide two-shot podcasts. B-roll: fetch_broll(query) \
 downloads stock clips or photos to use as `inserts` (needs a Pexels or Pixabay key); check them with \
 inspect_video first. Captions in another language or corrected wording: translate the digest phrases \

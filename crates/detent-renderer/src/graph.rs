@@ -618,28 +618,54 @@ const MIX_FORMAT: &str = "aformat=sample_fmts=fltp:sample_rates=48000:channel_la
 /// Voice processing, effects, ducked music and the final level, from
 /// `[achain]` to `[aout]`. The music input (if any) is `music_input`.
 /// Voice processing before the mix, ending with a comma (or empty).
-fn voice_chain(mix: AudioMix) -> &'static str {
+fn voice_chain(mix: AudioMix, noise_floor_db: Option<i16>) -> String {
     match mix {
-        AudioMix::Source => "",
+        AudioMix::Source => String::new(),
         // Rumble cut, then 3:1 compression from -20 dBFS.
         AudioMix::VoiceForward => {
             "highpass=f=80,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
+                .to_owned()
         }
-        // Rumble cut; adaptive FFT noise reduction that tracks the noise
-        // floor (12 dB less hiss, hum and room tone, gentle enough to keep
-        // breaths natural); a de-esser for the sibilance compression brings
-        // out; +2 dB of presence at 3 kHz; then the same compressor.
-        AudioMix::VoiceClean => {
-            "highpass=f=80,afftdn=nr=12:nf=-45:tn=1,deesser=i=0.4:f=0.5,\
+        // Rumble cut; FFT noise reduction (up to 20 dB) with its noise
+        // floor set 8 dB above the floor the index measured (the 5th
+        // percentile of 10 ms RMS reads a little under the real floor),
+        // which on test recordings removed 2-5 dB more noise than letting
+        // the filter track the floor itself; a de-esser for the sibilance
+        // compression brings out; +2 dB of presence at 3 kHz; then the same
+        // compressor.
+        AudioMix::VoiceClean => format!(
+            "highpass=f=80,afftdn=nr=20:nf={},deesser=i=0.4:f=0.5,\
 equalizer=f=3000:t=q:w=1.2:g=2,\
+acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,",
+            afftdn_floor(noise_floor_db)
+        ),
+        // Rumble cut; RNNoise with the built-in voice model (written next
+        // to the graph as `voice.rnnn`), 10% of the dry signal mixed back so
+        // the voice keeps its air; a 2:1 expander under -34 dBFS that takes
+        // at most 12 dB off the echo tail between words; then VoiceClean's
+        // de-esser, presence and compressor.
+        AudioMix::VoiceStudio => "highpass=f=80,arnndn=m=voice.rnnn:mix=0.9,\
+agate=threshold=0.02:ratio=2:range=0.25:attack=5:release=250:knee=4,\
+deesser=i=0.4:f=0.5,equalizer=f=3000:t=q:w=1.2:g=2,\
 acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
-        }
+            .to_owned(),
     }
 }
 
+/// `afftdn`'s noise floor (dB) for footage whose measured floor is
+/// `floor` (-45 when unknown), kept inside the range that sounds natural.
+fn afftdn_floor(floor: Option<i16>) -> i16 {
+    floor.map_or(-45, |f| f.saturating_add(8)).clamp(-70, -25)
+}
+
+/// The RNNoise model `VoiceStudio` reads, and the file name the filter
+/// graph expects it under in FFmpeg's working directory.
+pub const VOICE_MODEL: (&str, &[u8]) =
+    ("voice.rnnn", include_bytes!("../assets/rnnoise/voice.rnnn"));
+
 fn audio_finish(t: &ResolvedTimeline, music_input: Option<usize>, stmts: &mut Vec<String>) {
     let forward = t.output.audio_mix.is_voice();
-    let voice = voice_chain(t.output.audio_mix);
+    let voice = voice_chain(t.output.audio_mix, t.output.noise_floor_db);
     let Some(sound) = t.sound.as_ref() else {
         stmts.push(if forward {
             // Single-pass loudness normalisation (which works at 192 kHz
@@ -902,6 +928,7 @@ mod tests {
                 audio_mix: Default::default(),
                 opening_pop: false,
                 progress_bar: false,
+                noise_floor_db: None,
             },
             segments: vec![
                 seg(0, 30, 90, 0, path(vec![kf(0, 656.25, 607.5)])),
@@ -1103,12 +1130,46 @@ mod tests {
     }
 
     #[test]
+    fn voice_studio_runs_rnnoise_and_the_expander() {
+        let mut t = timeline();
+        t.output.audio_mix = AudioMix::VoiceStudio;
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        assert!(
+            f.contains("[achain]highpass=f=80,arnndn=m=voice.rnnn:mix=0.9,agate="),
+            "{f}"
+        );
+        assert!(
+            f.contains("deesser=") && f.contains("loudnorm=I=-14"),
+            "{f}"
+        );
+        assert_eq!(VOICE_MODEL.0, "voice.rnnn");
+        assert!(
+            VOICE_MODEL
+                .1
+                .starts_with(b"rnnoise-nu model file version 1")
+        );
+    }
+
+    #[test]
+    fn voice_clean_follows_the_measured_noise_floor() {
+        assert_eq!(afftdn_floor(None), -45);
+        assert_eq!(afftdn_floor(Some(-50)), -42);
+        assert_eq!(afftdn_floor(Some(-120)), -70);
+        assert_eq!(afftdn_floor(Some(-12)), -25);
+        let mut t = timeline();
+        t.output.audio_mix = AudioMix::VoiceClean;
+        t.output.noise_floor_db = Some(-47);
+        let f = compile(&t, Encoder::Libx264, None).filter;
+        assert!(f.contains("afftdn=nr=20:nf=-39,"), "{f}");
+    }
+
+    #[test]
     fn voice_clean_denoises_before_the_voice_chain() {
         let mut t = timeline();
         t.output.audio_mix = AudioMix::VoiceClean;
         let f = compile(&t, Encoder::Libx264, None).filter;
         assert!(
-            f.contains("[achain]highpass=f=80,afftdn=nr=12:nf=-45:tn=1,deesser="),
+            f.contains("[achain]highpass=f=80,afftdn=nr=20:nf=-45,deesser="),
             "{f}"
         );
         assert!(

@@ -425,12 +425,21 @@ pub enum AudioMix {
     /// presence. Use it on laptop mics, phone footage and noisy rooms; on
     /// clean studio audio `VoiceForward` alone sounds more natural.
     VoiceClean,
+    /// The strongest cleanup: a neural noise suppressor (RNNoise) that
+    /// removes non-steady noise too (keyboards, traffic, chatter), an
+    /// expander that lowers room echo between words, then the de-esser,
+    /// presence and loudness of `VoiceClean`. For echoey rooms and very
+    /// noisy footage; it can thin out music or ambience you want to keep.
+    VoiceStudio,
 }
 
 impl AudioMix {
     /// Whether the voice is compressed and loudness-normalised.
     pub fn is_voice(self) -> bool {
-        matches!(self, Self::VoiceForward | Self::VoiceClean)
+        matches!(
+            self,
+            Self::VoiceForward | Self::VoiceClean | Self::VoiceStudio
+        )
     }
 }
 

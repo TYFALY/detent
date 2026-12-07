@@ -210,6 +210,7 @@ pub struct FfmpegInfo {
     /// Compiled-in encoder names.
     pub encoders: Vec<String>,
     working: OnceLock<Vec<Encoder>>,
+    voice_studio: OnceLock<bool>,
 }
 
 impl FfmpegInfo {
@@ -234,6 +235,20 @@ impl FfmpegInfo {
             encoders: parse_encoders(&encoders),
             tools,
             working: OnceLock::new(),
+            voice_studio: OnceLock::new(),
+        })
+    }
+
+    /// Whether `audio_mix: VoiceStudio` can run: the `arnndn` filter with
+    /// its `mix` option (FFmpeg 5+, most 4.4 builds). Probed once.
+    pub fn supports_voice_studio(&self) -> bool {
+        *self.voice_studio.get_or_init(|| {
+            Command::new(&self.tools.ffmpeg)
+                .args(["-hide_banner", "-h", "filter=arnndn"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .is_ok_and(|o| arnndn_usable(&String::from_utf8_lossy(&o.stdout)))
         })
     }
 
@@ -309,6 +324,11 @@ impl FfmpegInfo {
     }
 }
 
+/// Whether `ffmpeg -h filter=arnndn` describes a filter with `mix`.
+fn arnndn_usable(help: &str) -> bool {
+    help.contains("Filter arnndn") && help.lines().any(|l| l.trim_start().starts_with("mix "))
+}
+
 /// `"ffmpeg version 6.1.1-3ubuntu5 ..."` → 6, `"n7.1"` → 7, git snapshot → None.
 pub fn parse_major(version_output: &str) -> Option<u32> {
     let v = version_output
@@ -339,6 +359,15 @@ pub fn parse_encoders(out: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn arnndn_needs_the_mix_option() {
+        let new = "Filter arnndn\n  Reduce noise\narnndn AVOptions:\n   model <string>\n   mix               <float>      ..F.A....T. set output vs input mix\n";
+        assert!(arnndn_usable(new));
+        let old = "Filter arnndn\narnndn AVOptions:\n   model <string>\n   m <string>\n";
+        assert!(!arnndn_usable(old));
+        assert!(!arnndn_usable("Unknown filter 'arnndn'."));
+    }
     use super::*;
 
     #[test]

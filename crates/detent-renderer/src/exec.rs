@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use detent_core::ResolvedTimeline;
 use detent_core::captions::{AssExtras, to_ass_with};
-use detent_core::edl::{CaptionPosition, CaptionStyle};
+use detent_core::edl::{AudioMix, CaptionPosition, CaptionStyle};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +101,9 @@ pub struct RenderMetrics {
     /// Video bitrate used to honour `max_bytes` (kbit/s), if one was set.
     #[serde(default)]
     pub video_kbps: Option<u32>,
+    /// Things the render did differently from the timeline, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Executes timelines with FFmpeg.
@@ -198,6 +201,28 @@ impl Renderer {
             .prefix("detent-render-")
             .tempdir()
             .map_err(io_err(Path::new("temp dir")))?;
+        let mut notes = Vec::new();
+        let fallback;
+        let t = if t.output.audio_mix == AudioMix::VoiceStudio {
+            if self.info.supports_voice_studio() {
+                let (name, bytes) = crate::graph::VOICE_MODEL;
+                let p = work.path().join(name);
+                std::fs::write(&p, bytes).map_err(io_err(&p))?;
+                t
+            } else {
+                notes.push(
+                    "audio_mix VoiceStudio needs FFmpeg's arnndn filter (FFmpeg 5 or later); \
+                     rendered with VoiceClean instead"
+                        .to_owned(),
+                );
+                let mut c = t.clone();
+                c.output.audio_mix = AudioMix::VoiceClean;
+                fallback = c;
+                &fallback
+            }
+        } else {
+            t
+        };
         let ass = if has_burned_text(t) {
             let c = t.captions.as_ref();
             let doc = to_ass_with(
@@ -366,6 +391,7 @@ impl Renderer {
             });
         }
         m.encoder = Some(encoder.ffmpeg_name().into());
+        m.notes = notes;
         Ok(m)
     }
 
@@ -670,5 +696,6 @@ fn run_with_progress(
         realtime_factor: if wall > 0.0 { out_s / wall } else { 0.0 },
         keyframe_drift_ms: None,
         video_kbps: None,
+        notes: Vec::new(),
     })
 }

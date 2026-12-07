@@ -64,8 +64,8 @@ pub struct ShortStyle {
     /// Cut um/uh/er (default true).
     #[serde(default = "default_true")]
     pub remove_fillers: bool,
-    /// Audio finish (default `VoiceForward`; `VoiceClean` for noisy
-    /// recordings).
+    /// Audio finish (default `VoiceForward`; `VoiceClean` for steady
+    /// noise, `VoiceStudio` for noisy or echoey rooms).
     #[serde(default = "default_mix")]
     pub audio_mix: AudioMix,
     /// Emoji stickers on key words, with a pop (default false).
