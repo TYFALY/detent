@@ -287,6 +287,24 @@ pub fn solve_segment(seg: &SegmentCamera<'_>) -> CameraPath {
                     _ => windows.push((t, until)),
                 }
             }
+            // The punch-in was asked for: when no file-level top peak falls in
+            // this clip, land it on the clip's own strongest emphasis instead
+            // of silently doing nothing.
+            if windows.is_empty()
+                && let Some(pk) = seg
+                    .index
+                    .audio
+                    .peaks
+                    .iter()
+                    .filter(|pk| {
+                        let t = pk.t_ms as f64 - lead_ms;
+                        t >= start_ms && t < end_ms
+                    })
+                    .max_by(|a, b| a.score.total_cmp(&b.score))
+            {
+                let t = pk.t_ms as f64 - lead_ms;
+                windows.push((t, t + p.punch_hold_ms as f64));
+            }
             punch_ins = windows.len() as u32;
             (0..n)
                 .map(|k| {
@@ -575,6 +593,34 @@ mod tests {
         // 1000 opens a window (to 2020, extended by 1600 to 2620); 2900 is
         // inside the 1.5 s cooldown; 5000 opens the second window.
         assert_eq!(path.punch_ins, 2, "{path:?}");
+    }
+
+    #[test]
+    fn requested_punch_in_falls_back_to_the_clips_strongest_peak() {
+        // Regression: a clip whose peaks were all below the file's top 15%
+        // got SpringPunchIn with zero punch-ins, silently ignoring the edit.
+        let mut peaks: Vec<ExcitementPeak> = (0..20)
+            .map(|k| ExcitementPeak {
+                t_ms: 20_000 + k * 500,
+                score: 5.0,
+            })
+            .collect();
+        peaks.push(ExcitementPeak {
+            t_ms: 1_200,
+            score: 1.0,
+        });
+        peaks.push(ExcitementPeak {
+            t_ms: 2_500,
+            score: 1.5,
+        });
+        peaks.sort_by_key(|p| p.t_ms);
+        let idx = index_with(vec![], peaks);
+        let path = solve_segment(&seg(&idx, MotionPreset::SpringPunchIn, 150));
+        assert_eq!(path.punch_ins, 1, "{path:?}");
+        // No peak at all in range: still nothing to land on.
+        let idx = index_with(vec![], vec![]);
+        let path = solve_segment(&seg(&idx, MotionPreset::SpringPunchIn, 150));
+        assert_eq!(path.punch_ins, 0);
     }
 
     #[test]
