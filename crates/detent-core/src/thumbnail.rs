@@ -373,17 +373,51 @@ pub fn plan_layout(
     };
     let (w, h) = (bw / zoom, bh / zoom);
     let (fx, fy) = (f.center().0 * src_w, f.center().1 * src_h);
-    // Where the face sits inside the picture (fractions of w, h).
-    let (ax, ay) = match (text_position, has_text) {
-        (_, false) => (0.5, 0.42),
-        (ThumbnailTextPosition::Left, _) => (0.68, 0.45),
-        (ThumbnailTextPosition::Right, _) => (0.32, 0.45),
-        (ThumbnailTextPosition::Top, _) => (0.5, 0.6),
-        (ThumbnailTextPosition::Bottom, _) => (0.5, 0.38),
-        (ThumbnailTextPosition::Auto, _) => (0.5, 0.45),
+    let place = |pos: ThumbnailTextPosition| {
+        // Where the face sits inside the picture (fractions of w, h).
+        let (ax, ay) = match (pos, has_text) {
+            (_, false) => (0.5, 0.42),
+            (ThumbnailTextPosition::Left, _) => (0.68, 0.45),
+            (ThumbnailTextPosition::Right, _) => (0.32, 0.45),
+            (ThumbnailTextPosition::Top, _) => (0.5, 0.6),
+            (ThumbnailTextPosition::Bottom, _) => (0.5, 0.38),
+            (ThumbnailTextPosition::Auto, _) => (0.5, 0.45),
+        };
+        let x = (fx - ax * w).clamp(0.0, (src_w - w).max(0.0));
+        let y = (fy - ay * h).clamp(0.0, (src_h - h).max(0.0));
+        (x, y)
     };
-    let x = (fx - ax * w).clamp(0.0, (src_w - w).max(0.0));
-    let y = (fy - ay * h).clamp(0.0, (src_h - h).max(0.0));
+    let (mut x, mut y) = place(text_position);
+    // A face near the top or bottom of the source cannot always be moved
+    // clear of a text band (the crop stops at the frame edge). Text over the
+    // eyes kills a thumbnail, so when the chosen band would cover the eyes
+    // and the user left the position to us, use the other band.
+    let band = 0.4;
+    let eyes = |y: f64| (f.y * src_h + 0.4 * face_h - y) / h;
+    if has_text && spec.text_position == ThumbnailTextPosition::Auto {
+        let flip = match text_position {
+            ThumbnailTextPosition::Top if eyes(y) < band => Some(ThumbnailTextPosition::Bottom),
+            ThumbnailTextPosition::Bottom if eyes(y) > 1.0 - band => {
+                Some(ThumbnailTextPosition::Top)
+            }
+            _ => None,
+        };
+        if let Some(p) = flip {
+            let (x2, y2) = place(p);
+            let clear = match p {
+                ThumbnailTextPosition::Bottom => eyes(y2) <= 1.0 - band,
+                _ => eyes(y2) >= band,
+            };
+            if clear {
+                (x, y) = (x2, y2);
+                return ThumbnailLayout {
+                    crop: (x, y, w, h),
+                    size: (ow, oh),
+                    text_position: p,
+                };
+            }
+        }
+    }
     ThumbnailLayout {
         crop: (x, y, w, h),
         size: (ow, oh),
@@ -445,7 +479,16 @@ pub fn thumbnail_ass(spec: &ThumbnailSpec, layout: &ThumbnailLayout) -> Option<S
     let area_h = if side { h * 0.8 } else { h * 0.32 };
     // Short lines beside the face read bigger: 2-3 stacked lines of huge
     // words is the classic layout.
-    let max_chars = if side { 8 } else { 14 };
+    let max_chars = if side {
+        8
+    } else if h > w {
+        // A 9:16 cover is seen as a narrow tile in the feed: few, huge words.
+        9
+    } else if h == w {
+        11
+    } else {
+        14
+    };
     let upper = text.to_uppercase();
     let lines = wrap_text(&upper, max_chars);
     let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f64;
@@ -645,6 +688,28 @@ mod tests {
         assert!((w / h - 9.0 / 16.0).abs() < 1e-9 && x + w <= 1920.0 + 1e-6);
         assert_eq!(l.text_position, ThumbnailTextPosition::Top);
 
+        // Regression: a face near the top of the source could not be moved
+        // under a top text band, so the words covered the eyes. Auto
+        // placement now moves the text to the bottom.
+        let high_face = FaceBox {
+            x: 0.45,
+            y: 0.05,
+            w: 0.12,
+            h: 0.22,
+        };
+        let l = plan_layout(&v, 1920.0, 1080.0, Some(high_face));
+        assert_eq!(l.text_position, ThumbnailTextPosition::Bottom, "{l:?}");
+        let (_, y, _, h) = l.crop;
+        let eyes = (0.05 * 1080.0 + 0.4 * 0.22 * 1080.0 - y) / h;
+        assert!(eyes < 0.6, "eyes stay above the bottom band: {eyes}");
+        // An explicit position is respected.
+        let pinned = ThumbnailSpec {
+            text_position: ThumbnailTextPosition::Top,
+            ..v.clone()
+        };
+        let l = plan_layout(&pinned, 1920.0, 1080.0, Some(high_face));
+        assert_eq!(l.text_position, ThumbnailTextPosition::Top);
+
         // No face: centred, text at the bottom.
         let l = plan_layout(&spec, 1920.0, 1080.0, None);
         assert_eq!(l.crop, (0.0, 0.0, 1920.0, 1080.0));
@@ -669,6 +734,24 @@ mod tests {
             ..ThumbnailSpec::default()
         };
         assert!(thumbnail_ass(&empty, &l).is_none());
+
+        // Regression: a 9:16 cover set "VIEWS DOUBLED" on one line at about
+        // 5% of the height; it now stacks into big lines.
+        let v = ThumbnailSpec {
+            text: Some("views doubled".into()),
+            aspect: ThumbnailAspect::Vertical9x16,
+            ..ThumbnailSpec::default()
+        };
+        let l = plan_layout(&v, 1920.0, 1080.0, None);
+        let ass = thumbnail_ass(&v, &l).unwrap();
+        assert!(ass.contains("VIEWS\\NDOUBLED"), "{ass}");
+        let size: f64 = ass
+            .lines()
+            .find(|l| l.starts_with("Style: Thumb"))
+            .and_then(|l| l.split(',').nth(2))
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        assert!(size >= 1920.0 * 0.09, "font size {size}");
     }
 
     #[test]

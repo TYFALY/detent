@@ -11,6 +11,7 @@
 //! * [`spring`], [`camera`] — critically damped virtual camera.
 //! * [`captions`] — syntactic caption chunking and `.ass` output.
 //! * [`timeline`] — `ResolvedTimeline` and its invariant checker.
+//! * [`shorts`] — batch short-form EDLs with one house style.
 //! * [`thumbnail`] — thumbnail frame ranking, layout and text overlay.
 //!
 //! The crate is pure Rust, has no I/O and never panics on untrusted input.
@@ -31,6 +32,7 @@ pub mod edl;
 pub mod error;
 pub mod index;
 pub mod moments;
+pub mod shorts;
 pub mod solver;
 pub mod spring;
 pub mod testkit;

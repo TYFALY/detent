@@ -17,6 +17,9 @@
 //!   thumbnail (face crop, bold text); returns the images.
 //! * `inspect_video` — contact sheet of any video, e.g. the rendered edit, so
 //!   the model can check its own work.
+//! * `make_shorts` — several finished shorts in one call: one house style,
+//!   framing chosen from the footage, a cover thumbnail and a contact sheet
+//!   for each.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +49,9 @@ detent turns long talking-head / screen recordings into tight, human-feeling edi
 Workflow:
 1. index_media(path) → read `digest.phrases` (what is said, with ms timings), \
 `digest.cut_windows` (pauses where cuts sound natural), `digest.excitement_ms` (vocal emphasis) \
-and `digest.shots_ms`. Look at the contact sheet image to judge framing. If `digest.framing_hint` is `PipFacecam` (a small facecam over screen/game content), set `output.layout` to `FitBlur` so the content is not cropped away; use `Crop` for talking heads.
+and `digest.shots_ms`. Look at the contact sheet image to judge framing. If `digest.framing_hint` is `PipFacecam` (a small facecam over screen/game content), set `output.layout` to `FitBlur` so the content is not cropped away; use `Crop` for talking heads. \
+Podcasts and interviews with two or more people in one wide shot: `motion_cues` preset `SpeakerFollow` \
+cuts the vertical crop to whoever is talking.
 For long files (streams, podcasts, anything over ~5 minutes) call find_moments(index_path) next: it ranks the best non-overlapping 15-60 s windows (energy, emphasis peaks, hook wording, payoff, dead air, laughs/shouts) with their text and reasons, so judge those instead of reading the whole transcript. Use `keywords` to find a topic, `exclude_ms` with the ranges already used to get more, and each moment's start_ms/end_ms/hook_score as the starting clip (trim inside it by meaning).
 2. Optionally inspect_keyframes(index_path, start_ms, end_ms) to verify a moment visually.
 3. solve_and_validate_edl(index_path, edl): choose clips by meaning (hook first), express camera \
@@ -75,6 +80,10 @@ removed before them is accounted for.
 result (framing, caption placement, text legibility, flashes) before telling the user it is done; fix \
 the EDL and re-render if anything is off. Solving another edit of the same file never overwrites an \
 earlier timeline (each edit gets its own timeline_path).
+Several shorts from one file: make_shorts(index_path, shorts=[{start_ms, end_ms, headline, \
+highlight_words, thumbnail_text}, ...]) does steps 3-5 for all of them in one call with one house style \
+and framing picked from the footage; review the returned contact sheets, then refine any short by \
+editing its returned `edl` and calling solve_and_validate_edl + render_timeline.
 5. make_thumbnail(index_path, output_path, spec) for the cover: `spec.text` is 2-5 huge words that \
 add curiosity rather than repeat the title, `highlight_words` 1-2 of them, `aspect` Landscape16x9 for \
 YouTube or Vertical9x16 for a Short's cover, `within_ms` = the clip used so the cover matches the \
@@ -286,6 +295,223 @@ pub struct InspectVideoParams {
     #[serde(default)]
     #[schemars(range(min = 1, max = 6))]
     pub rows: Option<u32>,
+}
+
+/// `make_shorts` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShortsParams {
+    /// Path returned by `index_media`.
+    pub index_path: String,
+    /// The shorts to make: ranges you chose (e.g. from find_moments, trimmed by
+    /// meaning), each with its own headline and thumbnail words. When empty,
+    /// the top `count` moments are used as they are, with no headline.
+    #[serde(default)]
+    pub shorts: Vec<detent_core::shorts::ShortRequest>,
+    /// With no `shorts`: how many to make from the best moments (1-10, default 3).
+    #[serde(default)]
+    pub count: Option<usize>,
+    /// With no `shorts`: shortest and longest moment in ms (default 15000-60000).
+    #[serde(default)]
+    pub min_ms: Option<u64>,
+    /// See `min_ms`.
+    #[serde(default)]
+    pub max_ms: Option<u64>,
+    /// Look shared by every short (captions, camera, layout, aspect, dead air,
+    /// fillers, thumbnails). Framing defaults to what the footage needs.
+    #[serde(default)]
+    pub style: detent_core::shorts::ShortStyle,
+    /// Folder for `short-1.mp4`, `short-1.jpg`, ... (default `shorts/` next to the index).
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Render quality (default standard; `draft` is fastest for a first look).
+    #[serde(default)]
+    pub quality: Quality,
+}
+
+/// One finished short.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortResult {
+    /// 1-based number (matches the file names).
+    pub number: usize,
+    /// Requested source range.
+    pub start_ms: u64,
+    /// Requested source range.
+    pub end_ms: u64,
+    /// Rendered video.
+    pub video_path: Option<String>,
+    /// Solved timeline (edit it with solve_and_validate_edl and re-render).
+    pub timeline_path: Option<String>,
+    /// Cover thumbnail.
+    pub thumbnail_path: Option<String>,
+    /// Contact sheet of the rendered video.
+    pub contact_sheet_path: Option<String>,
+    /// Output length.
+    pub duration_ms: Option<u64>,
+    /// Layout and camera used, and why.
+    pub framing: Option<detent_core::shorts::AutoFraming>,
+    /// The EDL that was solved (start from it to refine this short).
+    pub edl: Option<SemanticEdl>,
+    /// Solver warnings (requests that could not be honoured exactly).
+    pub warnings: Vec<String>,
+    /// What went wrong, when this short could not be made.
+    pub error: Option<String>,
+}
+
+/// Result of `make_shorts`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortsReport {
+    /// One entry per short, in order.
+    pub shorts: Vec<ShortResult>,
+    /// Notes about the batch.
+    pub notes: Vec<String>,
+}
+
+/// Blocking implementation of `make_shorts`, shared with the CLI. A short
+/// that fails is reported with its error and the batch goes on.
+pub fn make_shorts_blocking(
+    ffmpeg: &FfmpegTools,
+    render_tools: &Tools,
+    renderer: &Renderer,
+    p: &ShortsParams,
+    on_short: &mut dyn FnMut(&ShortResult),
+) -> anyhow::Result<ShortsReport> {
+    use detent_core::edl::AspectPreset;
+    use detent_core::shorts::{ShortRequest, short_edl};
+    use detent_core::thumbnail::{ThumbnailAspect, ThumbnailSpec};
+
+    let idx = read_index(&p.index_path).map_err(anyhow::Error::msg)?;
+    let out_dir = p.output_dir.as_ref().map_or_else(
+        || Path::new(&p.index_path).with_file_name("shorts"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&out_dir)?;
+    let mut notes = Vec::new();
+    let requests: Vec<ShortRequest> = if p.shorts.is_empty() {
+        let q = detent_core::moments::MomentQuery {
+            count: Some(p.count.unwrap_or(3).clamp(1, 10)),
+            min_ms: p.min_ms,
+            max_ms: p.max_ms,
+            ..Default::default()
+        };
+        let m = detent_core::moments::find_moments(&idx, &q);
+        notes.extend(m.notes);
+        notes.push(
+            "made from the top-ranked moments with no headline; for better shorts pass `shorts` \
+             with ranges trimmed by meaning and a headline each"
+                .into(),
+        );
+        m.moments
+            .into_iter()
+            .map(|m| ShortRequest {
+                start_ms: m.start_ms,
+                end_ms: m.end_ms,
+                headline: None,
+                highlight_words: Vec::new(),
+                thumbnail_text: None,
+                hook_score: Some(m.hook_score),
+                note: Some(m.opening_line),
+            })
+            .collect()
+    } else {
+        p.shorts.clone()
+    };
+    if requests.is_empty() {
+        notes.push("nothing to make: no moment fits the length limits".into());
+    }
+    let mut shorts = Vec::new();
+    for (k, req) in requests.iter().enumerate() {
+        let n = k + 1;
+        let mut r = ShortResult {
+            number: n,
+            start_ms: req.start_ms,
+            end_ms: req.end_ms,
+            video_path: None,
+            timeline_path: None,
+            thumbnail_path: None,
+            contact_sheet_path: None,
+            duration_ms: None,
+            framing: None,
+            edl: None,
+            warnings: Vec::new(),
+            error: None,
+        };
+        let res = (|| -> anyhow::Result<()> {
+            let (edl, framing) = short_edl(&idx, req, &p.style)?;
+            r.framing = Some(framing);
+            r.edl = Some(edl.clone());
+            let solved = match EdlSolver::default().solve(&edl, &idx) {
+                Ok(s) => s,
+                Err(CoreError::Validation(issues)) => anyhow::bail!(
+                    "invalid short: {}",
+                    issues
+                        .iter()
+                        .map(|i| format!("{}: {}", i.path, i.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                Err(e) => return Err(e.into()),
+            };
+            r.warnings = solved
+                .report
+                .diagnostics
+                .iter()
+                .filter(|d| d.level == detent_core::solver::Level::Warning)
+                .map(|d| format!("{}: {}", d.code, d.message))
+                .collect();
+            let tl = out_dir.join(format!("short-{n}.json"));
+            std::fs::write(&tl, serde_json::to_vec(&solved.timeline)?)?;
+            r.timeline_path = Some(tl.display().to_string());
+            let video = out_dir.join(format!("short-{n}.mp4"));
+            let opts = RenderOptions {
+                quality: p.quality,
+                encoder: EncoderChoice::Auto,
+                mode: RenderMode::Full,
+                batch_segments: None,
+                max_bytes: None,
+            };
+            let m = renderer.render(&solved.timeline, &video, &opts, &mut |_| {})?;
+            r.video_path = Some(video.display().to_string());
+            r.duration_ms = Some(m.output_duration_ms);
+            let sheet = detent_indexer::contact_sheet_range(
+                ffmpeg,
+                &video,
+                0,
+                m.output_duration_ms.max(1),
+                (6, 1),
+                160,
+                &out_dir.join(format!("short-{n}-sheet.jpg")),
+            )?;
+            r.contact_sheet_path = Some(sheet.path);
+            if p.style.thumbnails {
+                let spec = ThumbnailSpec {
+                    text: req.thumbnail_text.clone(),
+                    highlight_words: req.highlight_words.clone(),
+                    aspect: match p.style.aspect {
+                        AspectPreset::Vertical9x16 => ThumbnailAspect::Vertical9x16,
+                        AspectPreset::Square1x1 => ThumbnailAspect::Square1x1,
+                        _ => ThumbnailAspect::Landscape16x9,
+                    },
+                    within_ms: Some((req.start_ms, req.end_ms)),
+                    ..ThumbnailSpec::default()
+                };
+                let t = detent_renderer::thumbnail::make_thumbnails(
+                    render_tools,
+                    &idx,
+                    &spec,
+                    &out_dir.join(format!("short-{n}.jpg")),
+                )?;
+                r.thumbnail_path = t.thumbnails.first().map(|t| t.path.clone());
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            r.error = Some(format!("{e:#}"));
+        }
+        on_short(&r);
+        shorts.push(r);
+    }
+    Ok(ShortsReport { shorts, notes })
 }
 
 /// `check_campaign` parameters.
@@ -598,6 +824,25 @@ pub fn index_media_blocking(
     })
 }
 
+impl DetentServer {
+    /// The renderer, probed for working encoders on first use.
+    async fn renderer(&self) -> Result<Arc<Renderer>, String> {
+        self.state
+            .renderer
+            .get_or_try_init(|| {
+                let tools = self.state.render_tools.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || Renderer::new(tools).map(Arc::new))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                }
+            })
+            .await
+            .cloned()
+    }
+}
+
 #[tool_router(router = tool_router)]
 impl DetentServer {
     /// Creates a server.
@@ -775,21 +1020,8 @@ VideoToolbox, VA-API, else libx264). mode=preview uses keyframe-aligned stream c
 reframing or captions are needed. Returns throughput metrics."
     )]
     async fn render_timeline(&self, Parameters(p): Parameters<RenderParams>) -> CallToolResult {
-        let renderer = match self
-            .state
-            .renderer
-            .get_or_try_init(|| {
-                let tools = self.state.render_tools.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || Renderer::new(tools).map(Arc::new))
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())
-                }
-            })
-            .await
-        {
-            Ok(r) => r.clone(),
+        let renderer = match self.renderer().await {
+            Ok(r) => r,
             Err(e) => return tool_error(format!("renderer unavailable: {e}")),
         };
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<RenderMetrics> {
@@ -875,6 +1107,49 @@ Returns the images plus `alternatives` (other good frame times to pass as `at_ms
             }
             Ok(Err(e)) => tool_error(format!("make_thumbnail failed: {e:#}")),
             Err(e) => tool_error(format!("thumbnail worker failed: {e}")),
+        }
+    }
+
+    #[tool(
+        name = "make_shorts",
+        description = "Make several finished shorts in one call. Pass `shorts` (each a source range \
+you chose, plus its own headline, highlight_words and thumbnail_text) or just `count` to use the top \
+find_moments results. Every short gets one house style: dead air and um/uh cut, WordPunch captions, \
+opening pop, MobilePop grade, voice at -14 LUFS, and framing chosen from the footage (SpeakerFollow \
+for two or more people, punch-ins for one person, FitBlur for screens and facecams), all overridable \
+in `style`. Returns per short the video, timeline, EDL, cover thumbnail and warnings, plus a contact \
+sheet image of each render to review. Rendering takes roughly the clip length per short; use \
+quality=draft for a first pass."
+    )]
+    async fn make_shorts(&self, Parameters(p): Parameters<ShortsParams>) -> CallToolResult {
+        let renderer = match self.renderer().await {
+            Ok(r) => r,
+            Err(e) => return tool_error(format!("renderer unavailable: {e}")),
+        };
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            make_shorts_blocking(
+                &state.ffmpeg,
+                &state.render_tools,
+                &renderer,
+                &p,
+                &mut |_| {},
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(r)) => {
+                let mut content = vec![json_block(&r)];
+                content.extend(
+                    r.shorts
+                        .iter()
+                        .filter_map(|s| s.contact_sheet_path.as_deref())
+                        .filter_map(|p| image_block(Path::new(p))),
+                );
+                CallToolResult::success(content)
+            }
+            Ok(Err(e)) => tool_error(format!("make_shorts failed: {e:#}")),
+            Err(e) => tool_error(format!("shorts worker failed: {e}")),
         }
     }
 
@@ -983,6 +1258,7 @@ mod tests {
             "check_campaign",
             "make_thumbnail",
             "inspect_video",
+            "make_shorts",
         ] {
             assert!(names.contains(&n.to_owned()), "missing {n}: {names:?}");
         }

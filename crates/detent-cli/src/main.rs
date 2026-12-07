@@ -158,6 +158,31 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["text", "highlight_words", "at", "from", "boxed", "no_zoom"])]
         spec: Option<PathBuf>,
     },
+    /// Make several finished shorts in one go: house style, framing chosen
+    /// from the footage, a cover thumbnail and a contact sheet each.
+    Shorts {
+        /// `index.json` written by `detent index`.
+        index: PathBuf,
+        /// Output folder (default `shorts/` next to the index).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// How many, from the best moments (ignored with `--plan`).
+        #[arg(short = 'n', long, default_value_t = 3)]
+        count: usize,
+        /// Shortest moment in seconds.
+        #[arg(long, default_value_t = 15.0)]
+        min: f64,
+        /// Longest moment in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        max: f64,
+        /// JSON plan: `{"shorts": [{"start_ms", "end_ms", "headline", ...}], "style": {...}}`
+        /// (`detent schema shorts`).
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Quality preset.
+        #[arg(long, value_enum, default_value_t = QualityArg::Standard)]
+        quality: QualityArg,
+    },
     /// Check a clip against a campaign's rules before posting.
     Check {
         /// Campaign rules JSON (`detent schema campaign` prints the format).
@@ -232,6 +257,7 @@ enum SchemaArg {
     Timeline,
     Campaign,
     Thumbnail,
+    Shorts,
 }
 
 fn main() -> Result<()> {
@@ -368,6 +394,63 @@ fn main() -> Result<()> {
             };
             thumbnail(&index, &spec, &out)
         }
+        Cmd::Shorts {
+            index,
+            out,
+            count,
+            min,
+            max,
+            plan,
+            quality,
+        } => {
+            let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
+            let plan: ShortsPlan = match plan {
+                Some(p) => serde_json::from_str(&std::fs::read_to_string(&p)?)
+                    .with_context(|| format!("reading {}", p.display()))?,
+                None => ShortsPlan::default(),
+            };
+            let params = detent_mcp::ShortsParams {
+                index_path: index.display().to_string(),
+                shorts: plan.shorts,
+                count: Some(count),
+                min_ms: Some(ms(min)),
+                max_ms: Some(ms(max)),
+                style: plan.style,
+                output_dir: out.map(|o| o.display().to_string()),
+                quality: quality_of(quality),
+            };
+            let tools = Tools::default();
+            let renderer = Renderer::new(tools.clone())?;
+            let report = detent_mcp::make_shorts_blocking(
+                &FfmpegTools::default(),
+                &tools,
+                &renderer,
+                &params,
+                &mut |s| match (&s.video_path, &s.error) {
+                    (Some(v), _) => eprintln!(
+                        "short {}: {} ({:.1}s, {})",
+                        s.number,
+                        v,
+                        s.duration_ms.unwrap_or(0) as f64 / 1e3,
+                        s.framing.map_or("", |f| f.why)
+                    ),
+                    (None, Some(e)) => eprintln!("short {} failed: {e}", s.number),
+                    _ => {}
+                },
+            )?;
+            for n in &report.notes {
+                eprintln!("  note: {n}");
+            }
+            for s in &report.shorts {
+                for w in &s.warnings {
+                    eprintln!("  short {} [warn] {w}", s.number);
+                }
+            }
+            if report.shorts.iter().any(|s| s.error.is_some()) {
+                bail!("some shorts failed");
+            }
+            Ok(())
+        }
         Cmd::Mcp => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
@@ -377,6 +460,7 @@ fn main() -> Result<()> {
         Cmd::Schema { which } => {
             let s = match which {
                 SchemaArg::Edl => SemanticEdl::json_schema(),
+                SchemaArg::Shorts => schemars::schema_for!(ShortsPlan),
                 SchemaArg::Thumbnail => {
                     schemars::schema_for!(detent_core::thumbnail::ThumbnailSpec)
                 }
@@ -475,6 +559,26 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn read_index_file(p: &Path) -> Result<MediaIndex> {
     MediaIndex::from_json(&std::fs::read_to_string(p)?)
         .with_context(|| format!("reading {}", p.display()))
+}
+
+fn quality_of(q: QualityArg) -> Quality {
+    match q {
+        QualityArg::Draft => Quality::Draft,
+        QualityArg::Standard => Quality::Standard,
+        QualityArg::High => Quality::High,
+    }
+}
+
+/// `detent shorts --plan` file.
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ShortsPlan {
+    /// The shorts to make; empty uses the best moments.
+    #[serde(default)]
+    shorts: Vec<detent_core::shorts::ShortRequest>,
+    /// Look shared by every short.
+    #[serde(default)]
+    style: detent_core::shorts::ShortStyle,
 }
 
 fn thumbnail(index: &Path, spec: &detent_core::thumbnail::ThumbnailSpec, out: &Path) -> Result<()> {
@@ -625,11 +729,7 @@ fn render(
     let t = ResolvedTimeline::from_json(&std::fs::read_to_string(timeline)?)?;
     let renderer = Renderer::new(Tools::default())?;
     let opts = RenderOptions {
-        quality: match quality {
-            QualityArg::Draft => Quality::Draft,
-            QualityArg::Standard => Quality::Standard,
-            QualityArg::High => Quality::High,
-        },
+        quality: quality_of(quality),
         encoder: match encoder {
             EncoderArg::Auto => EncoderChoice::Auto,
             EncoderArg::Nvenc => EncoderChoice::Force(Encoder::H264Nvenc),
