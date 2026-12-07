@@ -39,6 +39,14 @@ Ordered by how much each gap costs a new user.
 
 ## Added in the latest round
 
+- Release builds for Intel Macs, Windows on ARM and NVIDIA GPUs (CUDA, Linux and Windows x64). The new targets may fail without blocking a release. The installers pick the CUDA build only when the CUDA 12 runtime is present and the binary starts.
+- `VoiceStudio`: RNNoise neural denoise plus an expander for room echo between words. `VoiceClean` now sets its denoiser from the noise floor measured while indexing (on a noisy test clip: speech-to-noise gap 27.9 dB before, 35.1 dB after).
+- `SplitStack` with three people, and captions moved onto the divider for two people. Before this, they covered the bottom face.
+- Animated emoji: `emoji_motion` `Pop`, `Bounce`, `Wiggle`, `Float`.
+- `make_shorts` B-roll: `broll: [{query | path, at_ms}]` per short, downloaded and cut in during the same call.
+
+## Added in the round before that
+
 - Speech model sizes on demand, up to large-v3-turbo; GPU (Metal, CUDA, Vulkan) whisper builds, with Metal in the macOS release.
 - `VoiceClean` audio mix.
 - Emoji captions: 80 Twemoji SVGs embedded and rasterised with `resvg` at render time, `emoji_words` overrides, `emoji_sfx` and `keyword_sfx` with a new `Ding` sound; caption `font` and `highlight_color`.
@@ -48,7 +56,7 @@ Ordered by how much each gap costs a new user.
 - Brand kits: `brand_kit` / `detent brand`, `brand` on `solve_and_validate_edl` and `make_shorts`.
 - Install: FFmpeg offered by both installers; Homebrew formula, winget manifests and optional code signing in the release workflow.
 
-## Added in the round before
+## Added two rounds before
 
 - One-step install: `install.sh` / `install.ps1` download a release archive and verify its SHA-256; `.github/workflows/release.yml` builds Linux x64/ARM64, macOS ARM64 and Windows x64 with whisper built in on every `v*` tag.
 - Automatic speech model: the first index without a transcript downloads `ggml-base.en.bin` (or `ggml-base.bin`), checks the file's GGML header and size, and caches it.
