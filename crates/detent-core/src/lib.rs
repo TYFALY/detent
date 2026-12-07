@@ -11,6 +11,7 @@
 //! * [`spring`], [`camera`] — critically damped virtual camera.
 //! * [`captions`] — syntactic caption chunking and `.ass` output.
 //! * [`timeline`] — `ResolvedTimeline` and its invariant checker.
+//! * [`thumbnail`] — thumbnail frame ranking, layout and text overlay.
 //!
 //! The crate is pure Rust, has no I/O and never panics on untrusted input.
 
@@ -33,6 +34,7 @@ pub mod moments;
 pub mod solver;
 pub mod spring;
 pub mod testkit;
+pub mod thumbnail;
 pub mod time;
 pub mod timeline;
 

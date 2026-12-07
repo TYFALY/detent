@@ -119,6 +119,45 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Make a click-worthy thumbnail: picks the sharpest expressive frame
+    /// with a big face, crops toward it and draws bold text beside it.
+    Thumbnail {
+        /// `index.json` written by `detent index`.
+        index: PathBuf,
+        /// Output image (`.jpg`, `.png` or `.webp`); variants add `-2`, `-3`...
+        #[arg(short, long)]
+        out: PathBuf,
+        /// The words on the thumbnail (2-5 words work best).
+        #[arg(short, long)]
+        text: Option<String>,
+        /// Draw this word in the accent colour (repeatable).
+        #[arg(long = "highlight")]
+        highlight_words: Vec<String>,
+        /// Shape.
+        #[arg(long, value_enum, default_value_t = ThumbAspectArg::Landscape)]
+        aspect: ThumbAspectArg,
+        /// Use the frame at this second instead of choosing one.
+        #[arg(long)]
+        at: Option<f64>,
+        /// Only choose frames from this second on.
+        #[arg(long, requires = "to")]
+        from: Option<f64>,
+        /// Only choose frames before this second.
+        #[arg(long, requires = "from")]
+        to: Option<f64>,
+        /// Black text on an accent-coloured box instead of white with a stroke.
+        #[arg(long)]
+        boxed: bool,
+        /// Keep the full frame instead of zooming toward the face.
+        #[arg(long)]
+        no_zoom: bool,
+        /// Make this many variants from different moments (1-4), for A/B tests.
+        #[arg(short = 'n', long, default_value_t = 1)]
+        variants: u32,
+        /// Or: a full `ThumbnailSpec` JSON file (`detent schema thumbnail`).
+        #[arg(long, conflicts_with_all = ["text", "highlight_words", "at", "from", "boxed", "no_zoom"])]
+        spec: Option<PathBuf>,
+    },
     /// Check a clip against a campaign's rules before posting.
     Check {
         /// Campaign rules JSON (`detent schema campaign` prints the format).
@@ -177,11 +216,22 @@ enum EncoderArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ThumbAspectArg {
+    /// 1280x720 (YouTube).
+    Landscape,
+    /// 1080x1920 (Shorts / TikTok / Reels cover).
+    Vertical,
+    /// 1080x1080.
+    Square,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum SchemaArg {
     Edl,
     Index,
     Timeline,
     Campaign,
+    Thumbnail,
 }
 
 fn main() -> Result<()> {
@@ -277,6 +327,47 @@ fn main() -> Result<()> {
                 json,
             )
         }
+        Cmd::Thumbnail {
+            index,
+            out,
+            text,
+            highlight_words,
+            aspect,
+            at,
+            from,
+            to,
+            boxed,
+            no_zoom,
+            variants,
+            spec,
+        } => {
+            use detent_core::thumbnail::{ThumbnailAspect, ThumbnailSpec, ThumbnailTextStyle};
+            let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
+            let spec = match spec {
+                Some(p) => serde_json::from_str::<ThumbnailSpec>(&std::fs::read_to_string(&p)?)
+                    .with_context(|| format!("reading {}", p.display()))?,
+                None => ThumbnailSpec {
+                    text,
+                    highlight_words,
+                    aspect: match aspect {
+                        ThumbAspectArg::Landscape => ThumbnailAspect::Landscape16x9,
+                        ThumbAspectArg::Vertical => ThumbnailAspect::Vertical9x16,
+                        ThumbAspectArg::Square => ThumbnailAspect::Square1x1,
+                    },
+                    at_ms: at.map(ms),
+                    within_ms: from.zip(to).map(|(a, b)| (ms(a), ms(b))),
+                    text_style: if boxed {
+                        ThumbnailTextStyle::Boxed
+                    } else {
+                        ThumbnailTextStyle::Stroke
+                    },
+                    face_zoom: !no_zoom,
+                    variants: Some(variants),
+                    ..ThumbnailSpec::default()
+                },
+            };
+            thumbnail(&index, &spec, &out)
+        }
         Cmd::Mcp => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
@@ -286,6 +377,9 @@ fn main() -> Result<()> {
         Cmd::Schema { which } => {
             let s = match which {
                 SchemaArg::Edl => SemanticEdl::json_schema(),
+                SchemaArg::Thumbnail => {
+                    schemars::schema_for!(detent_core::thumbnail::ThumbnailSpec)
+                }
                 SchemaArg::Index => schemars::schema_for!(MediaIndex),
                 SchemaArg::Timeline => schemars::schema_for!(ResolvedTimeline),
                 SchemaArg::Campaign => {
@@ -381,6 +475,31 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn read_index_file(p: &Path) -> Result<MediaIndex> {
     MediaIndex::from_json(&std::fs::read_to_string(p)?)
         .with_context(|| format!("reading {}", p.display()))
+}
+
+fn thumbnail(index: &Path, spec: &detent_core::thumbnail::ThumbnailSpec, out: &Path) -> Result<()> {
+    let idx = MediaIndex::from_json(
+        &std::fs::read_to_string(index).with_context(|| format!("reading {}", index.display()))?,
+    )?;
+    let report = detent_renderer::thumbnail::make_thumbnails(&Tools::default(), &idx, spec, out)?;
+    for t in &report.thumbnails {
+        println!(
+            "{}  frame {:.2}s  score {:.2}  {}",
+            t.path,
+            t.t_ms as f64 / 1e3,
+            t.score,
+            t.reasons.join("; ")
+        );
+    }
+    if !report.alternatives.is_empty() {
+        let alts: Vec<String> = report
+            .alternatives
+            .iter()
+            .map(|a| format!("{:.2}s ({:.2})", a.t_ms as f64 / 1e3, a.score))
+            .collect();
+        println!("  other good frames (use --at): {}", alts.join(", "));
+    }
+    Ok(())
 }
 
 fn moments(

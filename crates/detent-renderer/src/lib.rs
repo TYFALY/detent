@@ -22,6 +22,7 @@ pub mod error;
 pub mod exec;
 pub mod expr;
 pub mod graph;
+pub mod thumbnail;
 
 pub use encoder::{Encoder, EncoderChoice, FfmpegInfo, Quality, Tools};
 pub use error::{RenderError, Result};

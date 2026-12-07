@@ -321,7 +321,7 @@ fn wrap_headline(text: &str) -> String {
 
 /// Splits `words` into the fewest lines that fit `max` chars (a single long
 /// word may overflow), minimising the longest line.
-fn balance_lines(words: &[&str], max: usize) -> Vec<String> {
+pub(crate) fn balance_lines(words: &[&str], max: usize) -> Vec<String> {
     let n = words.len();
     if n == 0 {
         return Vec::new();
