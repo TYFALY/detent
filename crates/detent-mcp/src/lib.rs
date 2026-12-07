@@ -13,6 +13,10 @@
 //! * `render_timeline` — render a solved timeline; returns throughput.
 //! * `check_campaign` — test an edit, its rendered file and the post caption
 //!   against a campaign's rules before posting.
+//! * `make_thumbnail` — pick the best frame and render a click-worthy
+//!   thumbnail (face crop, bold text); returns the images.
+//! * `inspect_video` — contact sheet of any video, e.g. the rendered edit, so
+//!   the model can check its own work.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,9 +67,21 @@ it (music trailers, product footage) use `texts` (clip + offset_ms + duration_ms
 `chapters` work without a transcript too. Slow-mo replay: repeat the payoff range as another clip with \
 `speed: 0.5`. Dark footage (`digest.mean_luma` < 0.3): `output.exposure: Auto`. `output.progress_bar` \
 and `logo` are available.
+Filler sounds: `tighten: {max_silence_ms: 200, remove_fillers: true}` also cuts um/uh/er when the \
+transcript has them. Texts and inserts are placed by `offset_ms` into the clip as written; dead air \
+removed before them is accounted for.
 4. render_timeline(timeline_path, output_path) — use mode=preview first for a fast check; set \
-`max_size_mb` for upload limits (Instagram web: 10).
-5. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
+`max_size_mb` for upload limits (Instagram web: 10). Then inspect_video(output_path) and LOOK at the \
+result (framing, caption placement, text legibility, flashes) before telling the user it is done; fix \
+the EDL and re-render if anything is off. Solving another edit of the same file never overwrites an \
+earlier timeline (each edit gets its own timeline_path).
+5. make_thumbnail(index_path, output_path, spec) for the cover: `spec.text` is 2-5 huge words that \
+add curiosity rather than repeat the title, `highlight_words` 1-2 of them, `aspect` Landscape16x9 for \
+YouTube or Vertical9x16 for a Short's cover, `within_ms` = the clip used so the cover matches the \
+video, `variants: 3` for an A/B test. It picks the sharpest frame with a big face on a vocal reaction \
+and returns the images: judge them, and re-run with `at_ms` from `alternatives` if a face looks \
+mid-blink or mid-word.
+6. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
 fix every failed rule and relay the reminders to the user.
 Never invent pixel coordinates or FFmpeg filters; the schema does not accept them.";
 
@@ -192,6 +208,84 @@ pub struct SolveParams {
     pub extra_index_paths: Vec<String>,
     /// The Semantic EDL (editorial intent only).
     pub edl: SemanticEdl,
+    /// File name for the solved timeline, written next to `index_path` (e.g.
+    /// `short-2.json`). Default: `timeline-<hash of the edit>.json`, so solving
+    /// several edits of one file never overwrites a timeline still to render.
+    #[serde(default)]
+    pub timeline_name: Option<String>,
+}
+
+/// Default timeline file name for an edit: `timeline-<16 hex>.json`, a stable
+/// FNV-1a hash of the EDL and the source list. Each distinct edit gets its own
+/// file, and re-solving the same edit reuses it.
+pub fn timeline_file_name(edl: &SemanticEdl, extra_index_paths: &[String]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let body = serde_json::to_string(edl).unwrap_or_default();
+    for b in body
+        .bytes()
+        .chain(extra_index_paths.iter().flat_map(|p| p.bytes().chain([0])))
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("timeline-{h:016x}.json")
+}
+
+/// Rejects names that would escape the index folder.
+fn safe_file_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.contains(['/', '\\'])
+        || n == "."
+        || n == ".."
+        || Path::new(n).file_name().is_none_or(|f| f != n)
+    {
+        return Err(format!(
+            "timeline_name must be a plain file name like \"short-2.json\", got {name:?}"
+        ));
+    }
+    Ok(if n.ends_with(".json") {
+        n.to_owned()
+    } else {
+        format!("{n}.json")
+    })
+}
+
+/// `make_thumbnail` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailParams {
+    /// Path returned by `index_media`.
+    pub index_path: String,
+    /// Output image (`.jpg`, `.png` or `.webp`). Variants are written as
+    /// `name-2.jpg`, `name-3.jpg`, ... Default: `thumbnail.jpg` next to the index.
+    #[serde(default)]
+    pub output_path: Option<String>,
+    /// Words, look, shape and frame choice.
+    #[serde(default)]
+    pub spec: detent_core::thumbnail::ThumbnailSpec,
+}
+
+/// `inspect_video` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InspectVideoParams {
+    /// Any video file, typically the `output_path` of `render_timeline`.
+    pub path: String,
+    /// Range start (ms, default 0).
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+    /// Range end (ms, default the end of the file).
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    /// Grid columns (1-8, default 6).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 8))]
+    pub columns: Option<u32>,
+    /// Grid rows (1-6, default 2).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 6))]
+    pub rows: Option<u32>,
 }
 
 /// `check_campaign` parameters.
@@ -382,9 +476,18 @@ fn json_block<T: Serialize>(v: &T) -> ContentBlock {
 
 fn image_block(path: &Path) -> Option<ContentBlock> {
     let bytes = std::fs::read(path).ok()?;
+    let mime = match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
     Some(ContentBlock::image(
         base64::engine::general_purpose::STANDARD.encode(bytes),
-        "image/jpeg",
+        mime,
     ))
 }
 
@@ -637,7 +740,11 @@ On invalid input returns ALL issues as JSON pointers."
             let idx = read_indexes(&p.index_path, &p.extra_index_paths).map_err(tool_error)?;
             match EdlSolver::default().solve_sources(&p.edl, &idx) {
                 Ok(r) => {
-                    let path = Path::new(&p.index_path).with_file_name("timeline.json");
+                    let name = match &p.timeline_name {
+                        Some(n) => safe_file_name(n).map_err(tool_error)?,
+                        None => timeline_file_name(&p.edl, &p.extra_index_paths),
+                    };
+                    let path = Path::new(&p.index_path).with_file_name(name);
                     let json =
                         serde_json::to_vec(&r.timeline).map_err(|e| tool_error(e.to_string()))?;
                     std::fs::write(&path, json)
@@ -731,6 +838,114 @@ hook text in the first seconds. Returns pass/fail/skipped per rule plus the manu
             Err(e) => tool_error(format!("check worker failed: {e}")),
         }
     }
+
+    #[tool(
+        name = "make_thumbnail",
+        description = "Make a click-worthy thumbnail from an indexed file: ranks frames by face size, \
+vocal reaction (emphasis peaks), exposure and distance from shot changes, keeps the sharpest \
+(Laplacian variance), crops toward the face with the text on the empty side, applies a punchy grade \
+and draws 2-5 huge words (stroke or boxed, accent-coloured highlights) with libass. Landscape16x9 \
+(YouTube), Vertical9x16 (Shorts/TikTok cover) or Square1x1; `variants` up to 4 for A/B tests. \
+Returns the images plus `alternatives` (other good frame times to pass as `at_ms`)."
+    )]
+    async fn make_thumbnail(&self, Parameters(p): Parameters<ThumbnailParams>) -> CallToolResult {
+        let tools = self.state.render_tools.clone();
+        let res = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<detent_renderer::thumbnail::ThumbnailReport> {
+                let idx = read_index(&p.index_path).map_err(anyhow::Error::msg)?;
+                let out = p.output_path.map_or_else(
+                    || Path::new(&p.index_path).with_file_name("thumbnail.jpg"),
+                    PathBuf::from,
+                );
+                Ok(detent_renderer::thumbnail::make_thumbnails(
+                    &tools, &idx, &p.spec, &out,
+                )?)
+            },
+        )
+        .await;
+        match res {
+            Ok(Ok(r)) => {
+                let mut content = vec![json_block(&r)];
+                content.extend(
+                    r.thumbnails
+                        .iter()
+                        .filter_map(|t| image_block(Path::new(&t.path))),
+                );
+                CallToolResult::success(content)
+            }
+            Ok(Err(e)) => tool_error(format!("make_thumbnail failed: {e:#}")),
+            Err(e) => tool_error(format!("thumbnail worker failed: {e}")),
+        }
+    }
+
+    #[tool(
+        name = "inspect_video",
+        description = "Look at any video file, typically your own rendered edit: returns a \
+timestamped contact sheet of [start_ms, end_ms) (default the whole file) plus duration, size and \
+frame rate. Use it after render_timeline to check framing, captions, text and transitions before \
+reporting the edit as done."
+    )]
+    async fn inspect_video(&self, Parameters(p): Parameters<InspectVideoParams>) -> CallToolResult {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+            let path = PathBuf::from(&p.path);
+            let info = detent_indexer::probe::probe(&state.ffmpeg, &path)?;
+            let start = p
+                .start_ms
+                .unwrap_or(0)
+                .min(info.duration_ms.saturating_sub(1));
+            let end = p
+                .end_ms
+                .unwrap_or(info.duration_ms)
+                .min(info.duration_ms)
+                .max(start + 1);
+            let grid = (
+                p.columns.unwrap_or(6).clamp(1, 8),
+                p.rows.unwrap_or(2).clamp(1, 6),
+            );
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "video".into());
+            let out = std::env::temp_dir().join(format!("detent-inspect-{stem}-{start}-{end}.jpg"));
+            let sheet = detent_indexer::contact_sheet_range(
+                &state.ffmpeg,
+                &path,
+                start,
+                end,
+                grid,
+                200,
+                &out,
+            )?;
+            let v = info.video.as_ref();
+            Ok(serde_json::json!({
+                "contact_sheet_path": sheet.path,
+                "tile_ms": sheet.tile_ms,
+                "layout": "row-major; each tile is labelled with its timestamp",
+                "duration_ms": info.duration_ms,
+                "width": v.map(|v| v.width),
+                "height": v.map(|v| v.height),
+                "fps": v.map(|v| v.fps.as_f64()),
+                "has_audio": info.audio.is_some(),
+            }))
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => {
+                let mut content = vec![json_block(&v)];
+                if let Some(img) = v["contact_sheet_path"]
+                    .as_str()
+                    .map(Path::new)
+                    .and_then(image_block)
+                {
+                    content.push(img);
+                }
+                CallToolResult::success(content)
+            }
+            Ok(Err(e)) => tool_error(format!("inspect_video failed: {e:#}")),
+            Err(e) => tool_error(format!("inspect worker failed: {e}")),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -766,6 +981,8 @@ mod tests {
             "solve_and_validate_edl",
             "render_timeline",
             "check_campaign",
+            "make_thumbnail",
+            "inspect_video",
         ] {
             assert!(names.contains(&n.to_owned()), "missing {n}: {names:?}");
         }

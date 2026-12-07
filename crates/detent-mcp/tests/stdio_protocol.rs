@@ -104,8 +104,8 @@ fn lists_tools_with_strict_schemas() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names.len(),
-        6,
-        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign: {names:?}"
+        8,
+        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video: {names:?}"
     );
     let solve = tools
         .iter()
@@ -215,6 +215,37 @@ fn index_solve_render_round_trip() {
     assert_eq!(solved["report"]["cuts"].as_array().unwrap().len(), 2);
     let timeline = solved["timeline_path"].as_str().unwrap().to_owned();
 
+    // A second edit of the same file gets its own timeline: solving it must
+    // not overwrite the first one before it is rendered.
+    let other = c.call(
+        "solve_and_validate_edl",
+        json!({"index_path": index_path, "edl": {
+            "clips": [{"start_ms": 300, "end_ms": 2100, "hook_score": 0.4, "editorial_note": "alt"}]
+        }}),
+    );
+    let other_path = text(&other)["timeline_path"].as_str().unwrap().to_owned();
+    assert_ne!(other_path, timeline);
+    assert!(Path::new(&timeline).exists() && Path::new(&other_path).exists());
+    let named = c.call(
+        "solve_and_validate_edl",
+        json!({"index_path": index_path, "timeline_name": "short-2", "edl": {
+            "clips": [{"start_ms": 300, "end_ms": 2100, "hook_score": 0.4, "editorial_note": "alt"}]
+        }}),
+    );
+    assert!(
+        text(&named)["timeline_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("short-2.json")
+    );
+    let escape = c.call(
+        "solve_and_validate_edl",
+        json!({"index_path": index_path, "timeline_name": "../evil.json", "edl": {
+            "clips": [{"start_ms": 300, "end_ms": 2100, "hook_score": 0.4, "editorial_note": "alt"}]
+        }}),
+    );
+    assert_eq!(escape["isError"], json!(true), "{escape}");
+
     let out = dir.path().join("out.mp4");
     let r = c.call(
         "render_timeline",
@@ -233,4 +264,47 @@ fn index_solve_render_round_trip() {
     );
     assert_ne!(insp["isError"], json!(true), "{insp}");
     assert_eq!(insp["content"][1]["mimeType"], "image/jpeg");
+
+    // The model can look at its own render.
+    let seen = c.call("inspect_video", json!({"path": out.display().to_string()}));
+    assert_ne!(seen["isError"], json!(true), "{seen}");
+    let v = text(&seen);
+    assert_eq!(
+        (v["width"].as_u64(), v["height"].as_u64()),
+        (Some(360), Some(360))
+    );
+    assert_eq!(seen["content"][1]["type"], "image");
+
+    // Thumbnails: two variants, returned as images.
+    let thumb = dir.path().join("cover.png");
+    let t = c.call(
+        "make_thumbnail",
+        json!({"index_path": index_path, "output_path": thumb.display().to_string(),
+               "spec": {"text": "it finally works", "highlight_words": ["works"],
+                        "aspect": "Vertical9x16", "variants": 2}}),
+    );
+    assert_ne!(t["isError"], json!(true), "{t}");
+    let rep = text(&t);
+    assert_eq!(rep["thumbnails"].as_array().unwrap().len(), 2, "{rep}");
+    assert!(thumb.exists() && dir.path().join("cover-2.png").exists());
+    assert_eq!(t["content"][1]["mimeType"], "image/png");
+    let dims = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&thumb)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&dims.stdout).trim(), "1080,1920");
+    let bad = c.call(
+        "make_thumbnail",
+        json!({"index_path": index_path, "spec": {"text": "x", "font_size": 99}}),
+    );
+    let failed = bad.get("error").is_some() || bad["isError"] == json!(true);
+    assert!(failed, "unknown spec fields are rejected: {bad}");
 }
