@@ -108,6 +108,10 @@ pub struct Split {
     pub freezes: usize,
     /// Pauses removed.
     pub pauses: usize,
+    /// Hesitation sounds removed (ms), with `tighten.remove_fillers`.
+    pub filler_ms: u64,
+    /// Hesitation sounds removed.
+    pub fillers: usize,
 }
 
 /// Slowest and fastest accepted clip speed.
@@ -338,6 +342,29 @@ pub struct TightenSpec {
     #[serde(default = "default_max_silence")]
     #[schemars(range(min = 150, max = 2000))]
     pub max_silence_ms: u32,
+    /// Also cut hesitation sounds ("um", "uh", "er", "erm", "hmm") that the
+    /// transcript marks as words, the way a human editor tightens a take. The
+    /// captions lose them too. Needs a transcript that keeps fillers
+    /// (WhisperX, or whisper with a filler-friendly prompt); words like
+    /// "like" or "you know" are left alone because they often carry meaning.
+    #[serde(default)]
+    pub remove_fillers: bool,
+}
+
+/// Hesitation sounds removed by [`TightenSpec::remove_fillers`] (compared
+/// lowercase with punctuation stripped).
+pub const FILLER_WORDS: [&str; 12] = [
+    "um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "ahh", "hmm", "mm", "mmm",
+];
+
+/// Whether a transcript word is a hesitation sound.
+pub fn is_filler(word: &str) -> bool {
+    let w: String = word
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    FILLER_WORDS.contains(&w.as_str())
 }
 
 /// Default `max_silence_ms`.
@@ -351,6 +378,7 @@ impl Default for TightenSpec {
     fn default() -> Self {
         Self {
             max_silence_ms: DEFAULT_MAX_SILENCE_MS,
+            remove_fillers: false,
         }
     }
 }
@@ -781,7 +809,14 @@ impl SemanticEdl {
     /// shorter than [`MIN_CLIP_MS`], and each cut keeps 60 ms of room tone on
     /// both sides so speech never sounds clipped.
     pub fn tightened(&self, index: &MediaIndex, max_silence_ms: u32) -> (Self, Vec<usize>, u64) {
-        let s = self.split_clips(std::slice::from_ref(index), Some(max_silence_ms), false);
+        let s = self.split_clips(
+            std::slice::from_ref(index),
+            Some(TightenSpec {
+                max_silence_ms,
+                remove_fillers: false,
+            }),
+            false,
+        );
         (s.edl, s.origin, s.pause_ms)
     }
 
@@ -794,14 +829,17 @@ impl SemanticEdl {
     pub fn split_clips(
         &self,
         indexes: &[MediaIndex],
-        max_silence_ms: Option<u32>,
+        tighten: Option<TightenSpec>,
         drop_freezes: bool,
     ) -> Split {
+        let max_silence_ms = tighten.map(|t| t.max_silence_ms);
+        let remove_fillers = tighten.is_some_and(|t| t.remove_fillers);
         const KEEP_MS: u64 = 60;
         let mut clips = Vec::new();
         let mut origin = Vec::new();
         let (mut pause_ms, mut freeze_ms, mut freezes, mut pauses) =
             (0_u64, 0_u64, 0_usize, 0_usize);
+        let (mut filler_ms, mut fillers) = (0_u64, 0_usize);
         for (i, c) in self.clips.iter().enumerate() {
             let Some(index) = indexes.get(c.source) else {
                 clips.push(c.clone());
@@ -848,6 +886,49 @@ impl SemanticEdl {
                     }
                 }
             }
+            // (start, end) of fillers inside the clip; merged with the other
+            // cuts below and counted separately.
+            let mut filler_cuts: Vec<(u64, u64)> = Vec::new();
+            if remove_fillers {
+                let words = &index.transcript;
+                for (k, w) in words.iter().enumerate() {
+                    if w.end_ms <= lo || w.start_ms >= hi || !is_filler(&w.word) {
+                        continue;
+                    }
+                    // From the end of the previous word to the start of the
+                    // next one, minus a little room tone on each side, so no
+                    // real word is clipped.
+                    let prev_end = k
+                        .checked_sub(1)
+                        .map_or(0, |j| words[j].end_ms)
+                        .max(w.start_ms.saturating_sub(250));
+                    let next_start = words
+                        .get(k + 1)
+                        .map_or(u64::MAX, |n| n.start_ms)
+                        .min(w.end_ms + 250);
+                    let a = (prev_end + 30).min(w.start_ms);
+                    let b = next_start.saturating_sub(30).max(w.end_ms);
+                    if a <= lo + MIN_CLIP_MS {
+                        // A filler opening the clip ("Um, so..."): start after it.
+                        if hi.saturating_sub(b) >= MIN_CLIP_MS && b > lo {
+                            filler_ms += b - lo;
+                            fillers += 1;
+                            lo = b;
+                        }
+                    } else if b + MIN_CLIP_MS >= hi {
+                        // A trailing filler: end before it.
+                        if a.saturating_sub(lo) >= MIN_CLIP_MS && a < hi {
+                            filler_ms += hi - a;
+                            fillers += 1;
+                            hi = a;
+                        }
+                    } else {
+                        filler_cuts.push((a, b));
+                    }
+                }
+            }
+            cuts.extend(filler_cuts.iter().map(|&(a, b)| (a, b, false)));
+            cuts.retain(|r| r.0 >= lo && r.1 <= hi);
             cuts.sort_by_key(|r| r.0);
             let mut merged: Vec<(u64, u64, bool)> = Vec::new();
             for r in cuts {
@@ -870,9 +951,21 @@ impl SemanticEdl {
                     ..c.clone()
                 });
                 origin.push(i);
+                let filler_part: u64 = filler_cuts
+                    .iter()
+                    .map(|&(a, b)| b.min(pe).saturating_sub(a.max(ps)))
+                    .sum();
                 if freeze {
                     freeze_ms += pe - ps;
                     freezes += 1;
+                } else if filler_part > 0 {
+                    filler_ms += filler_part;
+                    fillers += 1;
+                    let rest = (pe - ps).saturating_sub(filler_part);
+                    if rest > 0 {
+                        pause_ms += rest;
+                        pauses += 1;
+                    }
                 } else {
                     pause_ms += pe - ps;
                     pauses += 1;
@@ -930,12 +1023,40 @@ impl SemanticEdl {
                 ..c.clone()
             })
             .collect();
+        // An offset names a moment of the clip as written. Once dead air or a
+        // freeze is cut out of the clip, that moment plays earlier, so find
+        // the piece that holds it and re-base the offset on that piece.
+        let locate = |orig: usize, offset_ms: u32| -> (usize, u32) {
+            let Some(c) = self.clips.get(orig) else {
+                return (first_piece(orig), offset_ms);
+            };
+            let speed = c.speed();
+            let target = c.start_ms as f64 + f64::from(offset_ms) * speed;
+            let pieces = origin
+                .iter()
+                .enumerate()
+                .filter(|&(_, &o)| o == orig)
+                .map(|(k, _)| (k, &clips[k]));
+            for (k, piece) in pieces {
+                if target < piece.end_ms as f64 {
+                    let into = (target - piece.start_ms as f64).max(0.0) / speed;
+                    return (k, into.round() as u32);
+                }
+            }
+            // Past the end of the clip: keep the old behaviour (validation
+            // has already accepted the offset on the clip as written).
+            (first_piece(orig), offset_ms)
+        };
         let inserts = self
             .inserts
             .iter()
-            .map(|c| Insert {
-                clip: first_piece(c.clip),
-                ..c.clone()
+            .map(|c| {
+                let (clip, offset_ms) = locate(c.clip, c.offset_ms);
+                Insert {
+                    clip,
+                    offset_ms,
+                    ..c.clone()
+                }
             })
             .collect();
         // Texts start with the first piece of their clip and, without an
@@ -943,14 +1064,18 @@ impl SemanticEdl {
         let texts = self
             .texts
             .iter()
-            .map(|t| TextOverlay {
-                clip: first_piece(t.clip),
-                end_clip: if t.duration_ms.is_none() {
-                    last_piece(t.end_clip.unwrap_or(t.clip))
-                } else {
-                    t.end_clip.map(first_piece)
-                },
-                ..t.clone()
+            .map(|t| {
+                let (clip, offset_ms) = locate(t.clip, t.offset_ms);
+                TextOverlay {
+                    clip,
+                    offset_ms,
+                    end_clip: if t.duration_ms.is_none() {
+                        last_piece(t.end_clip.unwrap_or(t.clip))
+                    } else {
+                        t.end_clip.map(first_piece)
+                    },
+                    ..t.clone()
+                }
             })
             .collect();
         let edl = Self {
@@ -971,6 +1096,8 @@ impl SemanticEdl {
             freeze_ms,
             freezes,
             pauses,
+            filler_ms,
+            fillers,
         }
     }
 
@@ -1363,6 +1490,98 @@ mod tests {
         let bad = r#"{"clips":[{"start_ms":0,"end_ms":1000,"hook_score":0.5,"editorial_note":"x"}],
             "motion_cues":[{"clip":0,"preset":"SpringPunchIn","x":120}]}"#;
         assert!(SemanticEdl::from_json(bad).is_err());
+    }
+
+    #[test]
+    fn overlay_offsets_follow_their_moment_through_tighten() {
+        // Regression: after dead air was cut out of a clip, texts and inserts
+        // kept their offset on the first piece, so they appeared later than
+        // the moment the EDL named (by the length of the removed pauses).
+        let index = crate::testkit::synthetic_index(30_000, 7);
+        let long: Vec<_> = index
+            .audio
+            .pauses
+            .iter()
+            .filter(|p| p.end_ms - p.start_ms > 400)
+            .collect();
+        let p = long[1];
+        let (start, end) = (long[0].end_ms, p.end_ms + 3_000);
+        // A moment 1 s after the second long pause, in source time.
+        let moment = p.end_ms + 1_000;
+        let offset = u32::try_from(moment - start).unwrap();
+        let edl = SemanticEdl::from_json(
+            &serde_json::json!({
+                "clips": [{ "start_ms": start, "end_ms": end, "hook_score": 0.5, "editorial_note": "x" }],
+                "texts": [{ "text": "here", "clip": 0, "offset_ms": offset, "duration_ms": 800 }],
+                "inserts": [{ "path": "a.png", "clip": 0, "offset_ms": offset, "duration_ms": 800 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = edl.split_clips(
+            std::slice::from_ref(&index),
+            Some(TightenSpec::default()),
+            false,
+        );
+        assert!(s.edl.clips.len() > 1, "the clip was split");
+        for (clip, off) in [
+            (s.edl.texts[0].clip, s.edl.texts[0].offset_ms),
+            (s.edl.inserts[0].clip, s.edl.inserts[0].offset_ms),
+        ] {
+            let piece = &s.edl.clips[clip];
+            assert!(
+                piece.start_ms <= moment && moment < piece.end_ms,
+                "{piece:?}"
+            );
+            assert_eq!(piece.start_ms + u64::from(off), moment);
+        }
+    }
+
+    #[test]
+    fn remove_fillers_cuts_um_and_uh_but_never_real_words() {
+        let mut index = crate::testkit::synthetic_index(30_000, 3);
+        let n = index.transcript.len();
+        let (open_k, mid_k) = (2, n / 2);
+        index.transcript[open_k].word = "Um,".into();
+        index.transcript[mid_k].word = "uh".into();
+        let start = index.transcript[open_k].start_ms;
+        let end = index.transcript[n - 3].end_ms;
+        let edl = SemanticEdl::from_json(
+            &serde_json::json!({
+                "clips": [{ "start_ms": start, "end_ms": end, "hook_score": 0.5, "editorial_note": "x" }],
+                "tighten": { "max_silence_ms": 2000, "remove_fillers": true }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = edl.split_clips(std::slice::from_ref(&index), edl.tighten, false);
+        assert_eq!(s.fillers, 2, "{s:?}");
+        let kept = |t: u64| s.edl.clips.iter().any(|c| c.start_ms <= t && t < c.end_ms);
+        for (k, w) in index.transcript.iter().enumerate() {
+            if w.start_ms < start || w.end_ms > end {
+                continue;
+            }
+            let mid = (w.start_ms + w.end_ms) / 2;
+            if k == open_k || k == mid_k {
+                assert!(!kept(mid), "filler {k} {w:?} was kept");
+            } else {
+                // Every real word is kept whole.
+                assert!(
+                    kept(w.start_ms) && kept(w.end_ms - 1),
+                    "word {k} {w:?} was clipped: {:?}",
+                    s.edl.clips
+                );
+            }
+        }
+        // Off by default.
+        let mut plain = edl.clone();
+        plain.tighten = Some(TightenSpec {
+            max_silence_ms: 2000,
+            remove_fillers: false,
+        });
+        let s = plain.split_clips(std::slice::from_ref(&index), plain.tighten, false);
+        assert_eq!((s.fillers, s.edl.clips.len()), (0, 1));
+        assert!(is_filler("Uhm...") && !is_filler("umbrella") && !is_filler("like"));
     }
 
     #[test]

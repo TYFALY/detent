@@ -204,7 +204,10 @@ fn tighten_and_flash_are_validated() {
         after_clip: 0,
         kind: VideoTransitionKind::Flash,
     }];
-    e.tighten = Some(TightenSpec { max_silence_ms: 50 });
+    e.tighten = Some(TightenSpec {
+        max_silence_ms: 50,
+        ..TightenSpec::default()
+    });
     e.headline_duration_ms = Some(3_000);
     let Err(CoreError::Validation(issues)) = EdlSolver::default().solve(&e, &idx) else {
         panic!("expected validation errors");

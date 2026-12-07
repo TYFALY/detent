@@ -319,11 +319,7 @@ impl EdlSolver {
             ix.validate()?;
         }
         edl.validate_sources(indexes)?;
-        let split = edl.split_clips(
-            indexes,
-            edl.tighten.map(|t| t.max_silence_ms),
-            edl.drop_freezes,
-        );
+        let split = edl.split_clips(indexes, edl.tighten, edl.drop_freezes);
         let mut notes = Vec::new();
         for (i, c) in edl.clips.iter().enumerate() {
             let overlap = |still: bool| -> u64 {
@@ -383,6 +379,24 @@ impl EdlSolver {
                         split.pause_ms,
                         edl.clips.len()
                     ),
+                );
+            }
+            if split.fillers > 0 {
+                res.report.diag(
+                    Level::Info,
+                    "fillers_removed",
+                    None,
+                    format!(
+                        "remove_fillers cut {} hesitation sound(s) (um, uh, ...), {} ms",
+                        split.fillers, split.filler_ms
+                    ),
+                );
+            } else if edl.tighten.is_some_and(|t| t.remove_fillers) {
+                res.report.diag(
+                    Level::Info,
+                    "no_fillers_found",
+                    None,
+                    "remove_fillers found no um/uh/er in the transcript of these clips (whisper often leaves them out; WhisperX keeps them)".into(),
                 );
             }
             if split.freeze_ms > 0 {
