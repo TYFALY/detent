@@ -31,6 +31,9 @@ jobs:
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
       WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
       WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    # New targets are `experimental`: if one fails to build, the release
+    # still goes out without it.
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,15 +41,53 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            features: whisper
+            experimental: false
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+            features: whisper
+            experimental: false
+          # Speech on the GPU through Metal; if that build fails, ship the CPU
+          # build rather than no macOS binary.
           - os: macos-14
             target: aarch64-apple-darwin
             archive: tar.gz
+            features: whisper-metal
+            fallback: whisper
+            experimental: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            features: whisper
+            experimental: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            features: whisper
+            experimental: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            features: whisper
+            experimental: true
+          # NVIDIA builds: speech on the GPU. They need the CUDA 12 runtime
+          # (cudart, cuBLAS) on the user's machine, so they are separate
+          # downloads and the installers only pick them when it is there.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            features: whisper-cuda
+            variant: -cuda
+            cuda: true
+            experimental: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            features: whisper-cuda
+            variant: -cuda
+            cuda: true
+            experimental: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,7 +95,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.target }}${{ matrix.variant }}
       # whisper-rs builds whisper.cpp with CMake and generates bindings with libclang.
       - name: Build tools (Linux)
         if: runner.os == 'Linux'
@@ -62,19 +103,28 @@ jobs:
       - name: Build tools (macOS)
         if: runner.os == 'macOS'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
-      - name: Build
-        if: runner.os == 'Linux'
-        run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
-      # Speech on the GPU through Metal; if that build fails, ship the CPU
-      # build rather than no macOS binary.
-      - name: Build (macOS)
-        if: runner.os == 'macOS'
+      - name: Build tools (Windows ARM)
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
         run: |
-          cargo build --release --locked -p detent-cli --features whisper-metal --target ${{ matrix.target }} \
-            || cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
+          if (-not (Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) { winget install --id LLVM.LLVM -e --silent --accept-source-agreements --accept-package-agreements }
+      - name: CUDA toolkit
+        if: matrix.cuda
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: '12.6.3'
+          method: network
+          sub-packages: ${{ runner.os == 'Linux' && '["nvcc", "cudart", "cudart-dev"]' || '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas", "libcublas-dev"]' || '[]' }}
+      - name: Build
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked -p detent-cli --features ${{ matrix.features }} --target ${{ matrix.target }} \
+            || { [ -n "${{ matrix.fallback }}" ] && cargo build --release --locked -p detent-cli --features ${{ matrix.fallback }} --target ${{ matrix.target }}; }
       - name: Build (Windows)
         if: runner.os == 'Windows'
-        run: cargo build --release --locked -p detent-cli --features whisper --target ${{ matrix.target }}
+        run: cargo build --release --locked -p detent-cli --features ${{ matrix.features }} --target ${{ matrix.target }}
         env:
           # The runner ships MSVC, CMake and LLVM (libclang for bindgen).
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
@@ -104,7 +154,9 @@ jobs:
           $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
           & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\${{ matrix.target }}\release\detent.exe"
           Remove-Item $pfx
+      # CUDA builds load the NVIDIA driver at start, which the runners lack.
       - name: Smoke test
+        if: '!matrix.cuda'
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/release/detent
@@ -115,7 +167,7 @@ jobs:
         shell: bash
         run: |
           # No version in the name, so .../releases/latest/download/<name> is stable.
-          name="detent-${{ matrix.target }}"
+          name="detent-${{ matrix.target }}${{ matrix.variant }}"
           mkdir -p "dist/$name"
           if [ "${{ runner.os }}" = "Windows" ]; then exe=detent.exe; else exe=detent; fi
           cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE "dist/$name/"
@@ -131,7 +183,7 @@ jobs:
           echo "file=$file" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.target }}${{ matrix.variant }}
           path: |
             dist/${{ steps.pkg.outputs.file }}
             dist/${{ steps.pkg.outputs.file }}.sha256
@@ -153,85 +205,68 @@ jobs:
       - name: Homebrew formula
         run: |
           version="${GITHUB_REF_NAME#v}"
-          sum() { cut -d ' ' -f 1 < "dist/detent-$1.tar.gz.sha256"; }
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          cat > dist/detent.rb <<RUBY
-          class Detent < Formula
-            desc "Local-first video editing engine for Claude: clips, captions and thumbnails"
-            homepage "https://github.com/${GITHUB_REPOSITORY}"
-            version "${version}"
-            license "MIT"
-            depends_on "ffmpeg"
-            on_macos do
-              url "${base}/detent-aarch64-apple-darwin.tar.gz"
-              sha256 "$(sum aarch64-apple-darwin)"
-            end
-            on_linux do
-              on_intel do
-                url "${base}/detent-x86_64-unknown-linux-gnu.tar.gz"
-                sha256 "$(sum x86_64-unknown-linux-gnu)"
-              end
-              on_arm do
-                url "${base}/detent-aarch64-unknown-linux-gnu.tar.gz"
-                sha256 "$(sum aarch64-unknown-linux-gnu)"
-              end
-            end
-            def install
-              bin.install "detent"
-            end
-            test do
-              system "#{bin}/detent", "--version"
-            end
-          end
-          RUBY
-          sed -i 's/^          //' dist/detent.rb
+          # One url/sha256 pair per archive this release has (experimental
+          # targets may be missing).
+          block() {
+            f="dist/detent-$1.tar.gz.sha256"
+            [ -f "$f" ] || return 0
+            printf '    %s do\n      url "%s/detent-%s.tar.gz"\n      sha256 "%s"\n    end\n' \
+              "$2" "$base" "$1" "$(cut -d ' ' -f 1 < "$f")"
+          }
+          {
+            echo 'class Detent < Formula'
+            echo '  desc "Local-first video editing engine for Claude: clips, captions and thumbnails"'
+            echo "  homepage \"https://github.com/${GITHUB_REPOSITORY}\""
+            echo "  version \"${version}\""
+            echo '  license "MIT"'
+            echo '  depends_on "ffmpeg"'
+            echo '  on_macos do'
+            block aarch64-apple-darwin on_arm
+            block x86_64-apple-darwin on_intel
+            echo '  end'
+            echo '  on_linux do'
+            block x86_64-unknown-linux-gnu on_intel
+            block aarch64-unknown-linux-gnu on_arm
+            echo '  end'
+            echo '  def install'
+            echo '    bin.install "detent"'
+            echo '  end'
+            echo '  test do'
+            echo '    system "#{bin}/detent", "--version"'
+            echo '  end'
+            echo 'end'
+          } > dist/detent.rb
           cat dist/detent.rb
-      # winget manifests for the Windows zip (a portable exe inside a zip).
+      # winget manifests for the Windows zips (a portable exe inside a zip).
       # Submit them to microsoft/winget-pkgs (manifests/t/TYFALY/detent/<version>/)
       # to enable `winget install TYFALY.detent`.
       - name: winget manifests
         run: |
           version="${GITHUB_REF_NAME#v}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          sha=$(cut -d ' ' -f 1 < dist/detent-x86_64-pc-windows-msvc.zip.sha256 | tr 'a-f' 'A-F')
-          cat > dist/TYFALY.detent.yaml <<YAML
-          PackageIdentifier: TYFALY.detent
-          PackageVersion: ${version}
-          DefaultLocale: en-US
-          ManifestType: version
-          ManifestVersion: 1.6.0
-          YAML
-          cat > dist/TYFALY.detent.installer.yaml <<YAML
-          PackageIdentifier: TYFALY.detent
-          PackageVersion: ${version}
-          InstallerType: zip
-          NestedInstallerType: portable
-          NestedInstallerFiles:
-            - RelativeFilePath: detent-x86_64-pc-windows-msvc\\detent.exe
-              PortableCommandAlias: detent
-          Dependencies:
-            PackageDependencies:
-              - PackageIdentifier: Gyan.FFmpeg
-          Installers:
-            - Architecture: x64
-              InstallerUrl: ${base}/detent-x86_64-pc-windows-msvc.zip
-              InstallerSha256: ${sha}
-          ManifestType: installer
-          ManifestVersion: 1.6.0
-          YAML
-          cat > dist/TYFALY.detent.locale.en-US.yaml <<YAML
-          PackageIdentifier: TYFALY.detent
-          PackageVersion: ${version}
-          PackageLocale: en-US
-          Publisher: TYFALY
-          PackageName: detent
-          License: MIT
-          ShortDescription: "Local-first video editing engine for Claude: clips, captions and thumbnails"
-          PackageUrl: https://github.com/${GITHUB_REPOSITORY}
-          ManifestType: defaultLocale
-          ManifestVersion: 1.6.0
-          YAML
-          sed -i 's/^          //' dist/TYFALY.detent*.yaml
+          installer() {
+            f="dist/detent-$2.zip.sha256"
+            [ -f "$f" ] || return 0
+            sha=$(cut -d ' ' -f 1 < "$f" | tr 'a-f' 'A-F')
+            printf '  - Architecture: %s\n    InstallerUrl: %s/detent-%s.zip\n    InstallerSha256: %s\n    NestedInstallerFiles:\n      - RelativeFilePath: detent-%s\\detent.exe\n        PortableCommandAlias: detent\n' \
+              "$1" "$base" "$2" "$sha" "$2"
+          }
+          printf '%s\n' "PackageIdentifier: TYFALY.detent" "PackageVersion: ${version}" \
+            "DefaultLocale: en-US" "ManifestType: version" "ManifestVersion: 1.6.0" > dist/TYFALY.detent.yaml
+          {
+            printf '%s\n' "PackageIdentifier: TYFALY.detent" "PackageVersion: ${version}" \
+              "InstallerType: zip" "NestedInstallerType: portable" \
+              "Dependencies:" "  PackageDependencies:" "    - PackageIdentifier: Gyan.FFmpeg" "Installers:"
+            installer x64 x86_64-pc-windows-msvc
+            installer arm64 aarch64-pc-windows-msvc
+            printf '%s\n' "ManifestType: installer" "ManifestVersion: 1.6.0"
+          } > dist/TYFALY.detent.installer.yaml
+          printf '%s\n' "PackageIdentifier: TYFALY.detent" "PackageVersion: ${version}" "PackageLocale: en-US" \
+            "Publisher: TYFALY" "PackageName: detent" "License: MIT" \
+            'ShortDescription: "Local-first video editing engine for Claude: clips, captions and thumbnails"' \
+            "PackageUrl: https://github.com/${GITHUB_REPOSITORY}" \
+            "ManifestType: defaultLocale" "ManifestVersion: 1.6.0" > dist/TYFALY.detent.locale.en-US.yaml
           cat dist/TYFALY.detent*.yaml
       - uses: softprops/action-gh-release@v2
         with:

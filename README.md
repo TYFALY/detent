@@ -111,7 +111,7 @@ flowchart LR
 
 ### Install
 
-Prebuilt binaries for Linux (x64, ARM64), macOS (Apple Silicon) and Windows (x64) come with speech recognition built in. On Linux and macOS:
+Prebuilt binaries for Linux (x64, ARM64), macOS (Apple Silicon and Intel) and Windows (x64, ARM64) come with speech recognition built in. On Linux and macOS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TYFALY/detent/main/install.sh | sh
@@ -142,7 +142,7 @@ The first `detent index` (or `index_media`) without a transcript downloads whisp
 
 For better words, pick a bigger model: `detent index talk.mp4 --model-size large-turbo` (or `model_size` on `index_media`, or `DETENT_WHISPER_SIZE` for every run). The sizes are `tiny` (~75 MB), `base` (~150 MB, the default), `small` (~470 MB), `medium` (~1.5 GB) and `large-turbo` (whisper large-v3-turbo, quantised to ~550 MB: close to large-v3 accuracy at a fraction of the cost). Each downloads once.
 
-The macOS release runs speech on the GPU through Metal. From source, build with `--features whisper-metal`, `whisper-cuda` (NVIDIA, needs the CUDA toolkit) or `whisper-vulkan` instead of `whisper`; `DETENT_WHISPER_GPU=0` forces the CPU.
+The Apple Silicon release runs speech on the GPU through Metal. On Linux x64 and Windows x64 with an NVIDIA card, the installers pick the CUDA build when the driver and the CUDA 12 runtime (cudart and cuBLAS, from the CUDA toolkit) are installed, check that it starts, and otherwise install the standard build; `DETENT_GPU=cuda` or `cpu` overrides the choice. On Windows on ARM, the installer falls back to the x64 build (run under emulation) if a release has no ARM64 build. From source, build with `--features whisper-metal`, `whisper-cuda` (NVIDIA, needs the CUDA toolkit) or `whisper-vulkan` instead of `whisper`; `DETENT_WHISPER_GPU=0` forces the CPU.
 
 ### From source
 
