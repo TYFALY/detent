@@ -241,6 +241,8 @@ Without a plan, `detent shorts` takes the top-ranked moments. With `--plan plan.
   "style": { "progress_bar": true } }
 ```
 
+A short can also cut to B-roll on the word it illustrates: `"broll": [{ "query": "rocket launch", "at_ms": 19000 }, { "path": "chart.png", "at_ms": 16000, "placement": "Upper" }]`. A `query` downloads matching stock video from Pexels or Pixabay into `broll/` next to the shorts (it needs a key, see *Stock B-roll*); a `path` uses your file. Each one is a full-frame cutaway for 2.5 s by default (`duration_ms`, or `placement` `Upper`, `Center` or `Lower` for a card). A query that cannot be downloaded is left out with a warning, and the short is still made.
+
 Each short gets `short-N.mp4`, its EDL `short-N.json`, a cover `short-N.jpg` and a contact sheet `short-N-sheet.jpg`. A short that fails validation is reported and the rest are still made. Real output on a two-person test video, where the framing was picked from the footage:
 
 ```text
@@ -338,7 +340,7 @@ For Claude Desktop, add this to `claude_desktop_config.json`:
 | `check_campaign` | `rules_path`, optional `timeline_path`, `video_path`, `caption` | pass / fail / skipped per rule, plus the manual reminders |
 | `make_thumbnail` | `index_path`, optional `output_path`, `spec` (`text`, `highlight_words`, `accent`, `aspect`, `at_ms`, `within_ms`, `text_position`, `text_style`, `face_zoom`, `variants`) | the thumbnails as images, the chosen frame times with reasons, and `alternatives` to pass as `at_ms` |
 | `inspect_video` | `path`, optional `start_ms`, `end_ms`, grid size | a timestamped contact sheet of any video (your render) plus its duration, size and frame rate |
-| `make_shorts` | `index_path`, optional `shorts` (`start_ms`, `end_ms`, `headline`, `highlight_words`, `thumbnail_text`, `hook_score`), or `count`/`min_ms`/`max_ms` to use the top moments, `style`, `brand`, `output_dir`, `quality` | per short: the video, its EDL and timeline, the framing chosen and why, the cover and a contact sheet to check; failures are listed per short |
+| `make_shorts` | `index_path`, optional `shorts` (`start_ms`, `end_ms`, `headline`, `highlight_words`, `thumbnail_text`, `hook_score`, `broll`), or `count`/`min_ms`/`max_ms` to use the top moments, `style`, `brand`, `output_dir`, `quality` | per short: the video, its EDL and timeline, the framing chosen and why, the cover and a contact sheet to check; failures are listed per short |
 | `fetch_broll` | `query`, optional `count`, `orientation`, `kind` (`Video` or `Photo`), `provider`, `output_dir`, `index_path` | the downloaded files with size, length, description, author and source page, ready for `inserts` |
 | `brand_kit` | `name` and `kit` to save, `name` to show, nothing to list | the saved path, the kit, or every saved kit with its description |
 

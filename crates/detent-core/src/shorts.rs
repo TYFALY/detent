@@ -13,8 +13,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::edl::{AspectPreset, AudioMix, CaptionStyle, MotionPreset, OutputLayout, SemanticEdl};
-use crate::error::Result;
+use crate::edl::{
+    AspectPreset, AudioMix, CaptionStyle, InsertPlacement, MotionPreset, OutputLayout, SemanticEdl,
+};
+use crate::error::{CoreError, Result, ValidationIssue};
 use crate::index::{FramingHint, MediaIndex, SubjectSource};
 
 /// One short to make.
@@ -40,6 +42,36 @@ pub struct ShortRequest {
     /// Why this moment (kept in the EDL for the record).
     #[serde(default)]
     pub note: Option<String>,
+    /// B-roll to cut to while the voice keeps playing.
+    #[serde(default)]
+    pub broll: Vec<ShortBroll>,
+}
+
+/// A B-roll moment inside a short: a file you have (`path`) or stock
+/// footage to search for (`query`, downloaded from Pexels or Pixabay; needs
+/// `PEXELS_API_KEY` or `PIXABAY_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShortBroll {
+    /// Image or video file to show.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub path: Option<String>,
+    /// Or: what the stock footage should show, e.g. "city traffic at night".
+    #[serde(default)]
+    #[schemars(length(min = 2, max = 100))]
+    pub query: Option<String>,
+    /// Source time (ms) it appears at, inside the short's range: on the
+    /// word it illustrates.
+    pub at_ms: u64,
+    /// Time on screen (ms, default 2500).
+    #[serde(default)]
+    #[schemars(range(min = 800, max = 8000))]
+    pub duration_ms: Option<u32>,
+    /// Where (default `Fullscreen`: a cutaway; `Upper`, `Center` or `Lower`
+    /// show it as a card over the speaker).
+    #[serde(default)]
+    pub placement: Option<InsertPlacement>,
 }
 
 /// The look shared by every short of a batch. Every field is optional.
@@ -209,6 +241,60 @@ pub fn short_edl(
         v["headline"] = serde_json::json!(h);
         v["headline_duration_ms"] = serde_json::json!(3000);
     }
+    let mut issues = Vec::new();
+    let mut inserts = Vec::new();
+    for (k, b) in req.broll.iter().enumerate() {
+        let at = format!("/broll/{k}");
+        let path = match (&b.path, &b.query) {
+            (Some(p), None) => p,
+            (Some(_), Some(_)) => {
+                issues.push(ValidationIssue::new(
+                    at.as_str(),
+                    "give `path` or `query`, not both".to_owned(),
+                ));
+                continue;
+            }
+            (None, Some(q)) => {
+                issues.push(ValidationIssue::new(
+                    at.as_str(),
+                    format!("stock footage for {q:?} was not downloaded; pass `path`"),
+                ));
+                continue;
+            }
+            (None, None) => {
+                issues.push(ValidationIssue::new(
+                    at.as_str(),
+                    "needs `path` (a file) or `query` (stock footage to find)".to_owned(),
+                ));
+                continue;
+            }
+        };
+        if !(req.start_ms..req.end_ms).contains(&b.at_ms) {
+            issues.push(ValidationIssue::new(
+                format!("{at}/at_ms"),
+                format!(
+                    "{} ms is outside this short ({}-{} ms)",
+                    b.at_ms, req.start_ms, req.end_ms
+                ),
+            ));
+            continue;
+        }
+        let room = req.end_ms - b.at_ms;
+        let duration = u64::from(b.duration_ms.unwrap_or(2_500).clamp(800, 8_000)).min(room);
+        inserts.push(serde_json::json!({
+            "path": path,
+            "clip": 0,
+            "offset_ms": b.at_ms - req.start_ms,
+            "duration_ms": duration.max(400),
+            "placement": b.placement.unwrap_or(InsertPlacement::Fullscreen),
+        }));
+    }
+    if !issues.is_empty() {
+        return Err(CoreError::Validation(issues));
+    }
+    if !inserts.is_empty() {
+        v["inserts"] = serde_json::Value::Array(inserts);
+    }
     let edl = SemanticEdl::from_json(&v.to_string())?;
     Ok((edl, framing))
 }
@@ -228,7 +314,82 @@ mod tests {
             thumbnail_text: None,
             hook_score: None,
             note: None,
+            broll: Vec::new(),
         }
+    }
+
+    #[test]
+    fn broll_becomes_cutaways_at_its_moment() {
+        let idx = synthetic_index(60_000, 4);
+        let mut r = req(5_000, 25_000);
+        r.broll = vec![
+            ShortBroll {
+                path: Some("city.mp4".into()),
+                query: None,
+                at_ms: 9_000,
+                duration_ms: None,
+                placement: None,
+            },
+            ShortBroll {
+                path: Some("chart.png".into()),
+                query: None,
+                at_ms: 24_000,
+                duration_ms: Some(6_000),
+                placement: Some(InsertPlacement::Upper),
+            },
+        ];
+        let (edl, _) = short_edl(&idx, &r, &ShortStyle::default()).unwrap();
+        let i = &edl.inserts;
+        assert_eq!(i.len(), 2);
+        assert_eq!(
+            (i[0].clip, i[0].offset_ms, i[0].duration_ms),
+            (0, 4_000, 2_500)
+        );
+        assert_eq!(i[0].placement, InsertPlacement::Fullscreen);
+        // Cut short at the end of the short.
+        assert_eq!((i[1].offset_ms, i[1].duration_ms), (19_000, 1_000));
+        assert_eq!(i[1].placement, InsertPlacement::Upper);
+
+        // Every mistake is reported, with its place.
+        r.broll = vec![
+            ShortBroll {
+                path: None,
+                query: Some("city".into()),
+                at_ms: 9_000,
+                duration_ms: None,
+                placement: None,
+            },
+            ShortBroll {
+                path: Some("a.png".into()),
+                query: Some("x".into()),
+                at_ms: 9_000,
+                duration_ms: None,
+                placement: None,
+            },
+            ShortBroll {
+                path: None,
+                query: None,
+                at_ms: 9_000,
+                duration_ms: None,
+                placement: None,
+            },
+            ShortBroll {
+                path: Some("a.png".into()),
+                query: None,
+                at_ms: 40_000,
+                duration_ms: None,
+                placement: None,
+            },
+        ];
+        let Err(CoreError::Validation(issues)) = short_edl(&idx, &r, &ShortStyle::default()) else {
+            panic!("expected validation issues");
+        };
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/broll/0", "/broll/1", "/broll/2", "/broll/3/at_ms"],
+            "{issues:?}"
+        );
     }
 
     #[test]

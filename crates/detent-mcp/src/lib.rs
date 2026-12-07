@@ -105,7 +105,8 @@ More craft: `captions.emoji: true` pops a matching emoji on key words (override 
 `output.audio_mix: VoiceClean` removes steady noise (hiss, hum, fans) at the level measured in the \
 footage; `VoiceStudio` also removes changing noise (keyboards, traffic) with a neural denoiser and \
 lowers room echo, at the cost of some colour in the voice: use it when the noise is the bigger problem. `output.layout: \
-SplitStack` stacks two or three people (left on top) for wide podcast shots; captions go on the divider. B-roll: fetch_broll(query) \
+SplitStack` stacks two or three people (left on top) for wide podcast shots; captions go on the divider. B-roll: in make_shorts, give a short `broll`: [{query or path, at_ms}] to cut to stock footage \
+(downloaded for you) or your own file on the word it illustrates; or fetch_broll(query) \
 downloads stock clips or photos to use as `inserts` (needs a Pexels or Pixabay key); check them with \
 inspect_video first. Captions in another language or corrected wording: translate the digest phrases \
 and pass them as `caption_lines` [{start_ms, end_ms, text}] in source time (max 80 characters each). \
@@ -491,6 +492,7 @@ pub fn make_shorts_blocking(
                 thumbnail_text: None,
                 hook_score: Some(m.hook_score),
                 note: Some(m.opening_line),
+                broll: Vec::new(),
             })
             .collect()
     } else {
@@ -518,7 +520,8 @@ pub fn make_shorts_blocking(
             error: None,
         };
         let res = (|| -> anyhow::Result<()> {
-            let (mut edl, framing) = short_edl(&idx, req, &p.style)?;
+            let req = fetch_short_broll(req, p.style.aspect, &out_dir, &mut r.warnings);
+            let (mut edl, framing) = short_edl(&idx, &req, &p.style)?;
             if let Some(b) = &brand {
                 b.apply_over(&mut edl);
             }
@@ -536,13 +539,14 @@ pub fn make_shorts_blocking(
                 ),
                 Err(e) => return Err(e.into()),
             };
-            r.warnings = solved
-                .report
-                .diagnostics
-                .iter()
-                .filter(|d| d.level == detent_core::solver::Level::Warning)
-                .map(|d| format!("{}: {}", d.code, d.message))
-                .collect();
+            r.warnings.extend(
+                solved
+                    .report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.level == detent_core::solver::Level::Warning)
+                    .map(|d| format!("{}: {}", d.code, d.message)),
+            );
             let tl = out_dir.join(format!("short-{n}.json"));
             std::fs::write(&tl, serde_json::to_vec(&solved.timeline)?)?;
             r.timeline_path = Some(tl.display().to_string());
@@ -596,6 +600,53 @@ pub fn make_shorts_blocking(
         shorts.push(r);
     }
     Ok(ShortsReport { shorts, notes })
+}
+
+/// `req` with each B-roll `query` replaced by a downloaded stock file (in
+/// `out_dir/broll`). A query that cannot be fetched is dropped with a
+/// warning, so a missing key or a dead network costs the cutaway, not the
+/// short.
+fn fetch_short_broll(
+    req: &detent_core::shorts::ShortRequest,
+    aspect: detent_core::edl::AspectPreset,
+    out_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> detent_core::shorts::ShortRequest {
+    use detent_core::edl::AspectPreset;
+    let mut req = req.clone();
+    let orientation = match aspect {
+        AspectPreset::Vertical9x16 => broll::Orientation::Portrait,
+        AspectPreset::Square1x1 => broll::Orientation::Square,
+        _ => broll::Orientation::Landscape,
+    };
+    req.broll.retain_mut(|b| {
+        let (None, Some(q)) = (&b.path, &b.query) else {
+            return true;
+        };
+        let query = broll::BrollQuery {
+            query: q.clone(),
+            count: 1,
+            orientation,
+            kind: broll::MediaKind::Video,
+            provider: None,
+        };
+        match broll::fetch(&query, &out_dir.join("broll")) {
+            Ok(items) if !items.is_empty() => {
+                b.path = Some(items[0].path.clone());
+                b.query = None;
+                true
+            }
+            Ok(_) => {
+                warnings.push(format!("broll {q:?}: no stock footage found; left out"));
+                false
+            }
+            Err(e) => {
+                warnings.push(format!("broll {q:?}: {e:#}; left out"));
+                false
+            }
+        }
+    });
+    req
 }
 
 /// `check_campaign` parameters.
@@ -1427,6 +1478,36 @@ pub async fn serve_stdio(settings: ServerSettings) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broll_query_that_cannot_be_fetched_is_left_out_with_a_warning() {
+        if std::env::var_os("PEXELS_API_KEY").is_some()
+            || std::env::var_os("PIXABAY_API_KEY").is_some()
+        {
+            return; // would reach the network
+        }
+        let req: detent_core::shorts::ShortRequest = serde_json::from_value(serde_json::json!({
+            "start_ms": 0, "end_ms": 9000,
+            "broll": [ { "path": "mine.png", "at_ms": 1000 },
+                       { "query": "city at night", "at_ms": 4000 } ]
+        }))
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut warnings = Vec::new();
+        let out = fetch_short_broll(
+            &req,
+            detent_core::edl::AspectPreset::Vertical9x16,
+            d.path(),
+            &mut warnings,
+        );
+        assert_eq!(out.broll.len(), 1);
+        assert_eq!(out.broll[0].path.as_deref(), Some("mine.png"));
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("city at night") && warnings[0].contains("API key"),
+            "{warnings:?}"
+        );
+    }
 
     #[test]
     fn tool_schemas_are_strict_and_complete() {
