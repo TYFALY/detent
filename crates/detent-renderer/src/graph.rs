@@ -668,6 +668,16 @@ afade=t=in:d=0.25:curve=exp,afade=t=out:st=0.25:d=0.17:curve=exp"
 
 const MIX_FORMAT: &str = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
 
+/// Restamps audio from its sample count. `loudnorm` emits a short frame
+/// where its 3 s look-ahead ends but still advances the next timestamp by
+/// a full 100 ms frame, so its output carries a timestamp gap (33 ms in
+/// practice) although no samples are missing. The muxer counts that gap
+/// into the track duration, and `afade` with a start time lands early.
+const RESTAMP: &str = "asetpts=N/SR/TB";
+
+/// The final voice level: -14 LUFS, back at 48 kHz, then [`RESTAMP`].
+const VOICE_LEVEL: &str = "loudnorm=I=-14:TP=-3:LRA=9,aresample=48000,asetpts=N/SR/TB";
+
 /// Voice processing, effects, ducked music and the final level, from
 /// `[achain]` to `[aout]`. The music input (if any) is `music_input`.
 /// Voice processing before the mix, ending with a comma (or empty).
@@ -723,7 +733,7 @@ fn audio_finish(t: &ResolvedTimeline, music_input: Option<usize>, stmts: &mut Ve
         stmts.push(if forward {
             // Single-pass loudness normalisation (which works at 192 kHz
             // internally) after the voice chain.
-            format!("[achain]{voice}loudnorm=I=-14:TP=-3:LRA=9,aresample=48000[aout]")
+            format!("[achain]{voice}{VOICE_LEVEL}[aout]")
         } else {
             "[achain]anull[aout]".to_owned()
         });
@@ -745,7 +755,7 @@ fn audio_finish(t: &ResolvedTimeline, music_input: Option<usize>, stmts: &mut Ve
         let fade_out = (dur - 0.8).max(0.0);
         let tail = if duck { "[mus0]" } else { "[mus]" };
         stmts.push(format!(
-            "[{input}:a:0]loudnorm=I=-14:TP=-2:LRA=11,{MIX_FORMAT},volume={:.1}dB,afade=t=in:d=0.5,afade=t=out:st={fade_out:.3}:d=0.8{tail}",
+            "[{input}:a:0]loudnorm=I=-14:TP=-2:LRA=11,{MIX_FORMAT},{RESTAMP},volume={:.1}dB,afade=t=in:d=0.5,afade=t=out:st={fade_out:.3}:d=0.8{tail}",
             m.volume_db
         ));
         if duck {
@@ -783,7 +793,7 @@ fn audio_finish(t: &ResolvedTimeline, music_input: Option<usize>, stmts: &mut Ve
     }
     let pads: String = mix.iter().map(|l| format!("[{l}]")).collect();
     let level = if forward {
-        "loudnorm=I=-14:TP=-3:LRA=9,aresample=48000"
+        VOICE_LEVEL
     } else {
         // Keep the source level, but never let the extra layers clip.
         "alimiter=limit=0.95:level=0"
@@ -1284,6 +1294,12 @@ mod tests {
             f.contains("acompressor=") && f.contains("loudnorm=I=-14"),
             "{f}"
         );
+        // loudnorm leaves a timestamp gap; the output is restamped from
+        // the sample count so the AAC track is not a frame longer.
+        assert!(
+            f.contains("loudnorm=I=-14:TP=-3:LRA=9,aresample=48000,asetpts=N/SR/TB[aout]"),
+            "{f}"
+        );
         t.output.audio_mix = AudioMix::Source;
         let f = compile(&t, Encoder::Libx264, None).filter;
         assert!(
@@ -1332,6 +1348,10 @@ mod tests {
             "{f}"
         );
         assert!(
+            f.contains("channel_layouts=stereo,asetpts=N/SR/TB,volume=-20.0dB"),
+            "{f}"
+        );
+        assert!(
             f.contains("volume=-20.0dB,afade=t=in:d=0.5,afade=t=out:st=3.200:d=0.8[mus0]"),
             "{f}"
         );
@@ -1352,7 +1372,7 @@ mod tests {
         );
         assert!(f.contains("[pop0]adelay=delays=100:all=1[popd0]"), "{f}");
         assert!(
-            f.contains("[vox][mus][whooshd0][whooshd1][popd0]amix=inputs=5:normalize=0:duration=first:dropout_transition=0,loudnorm=I=-14"),
+            f.contains("[vox][mus][whooshd0][whooshd1][popd0]amix=inputs=5:normalize=0:duration=first:dropout_transition=0,loudnorm=I=-14:TP=-3:LRA=9,aresample=48000,asetpts=N/SR/TB[aout]"),
             "{f}"
         );
         // Without sound design the mix is unchanged.

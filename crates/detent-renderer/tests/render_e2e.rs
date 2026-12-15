@@ -18,6 +18,11 @@ use detent_renderer::{
 };
 use serde_json::Value;
 
+/// How far the audio track's header duration may sit from the solved
+/// video duration: under a third of a 30 fps frame, so a whole stray frame
+/// of audio (the `loudnorm` timestamp gap) fails.
+const AV_TOLERANCE_S: f64 = 0.01;
+
 /// 8 s, 640x360 @ 30 fps busy test pattern with a hard cut at 4 s; speech-like
 /// tone bursts separated by silences at 1.8-2.4 s and 5.6-6.2 s.
 fn fixture(dir: &Path) -> Option<PathBuf> {
@@ -209,7 +214,7 @@ fn full_render_is_frame_exact() {
     let a_dur: f64 = a["duration"].as_str().unwrap().parse().unwrap();
     let v_dur = t.duration_us as f64 / 1e6;
     assert!(
-        (a_dur - v_dur).abs() < 0.05,
+        (a_dur - v_dur).abs() < AV_TOLERANCE_S,
         "audio {a_dur}s vs video {v_dur}s"
     );
 }
@@ -264,7 +269,7 @@ fn finishing_effects_keep_frames_and_sync() {
         let a_dur: f64 = a["duration"].as_str().unwrap().parse().unwrap();
         let v_dur = t.duration_us as f64 / 1e6;
         assert!(
-            (a_dur - v_dur).abs() < 0.05,
+            (a_dur - v_dur).abs() < AV_TOLERANCE_S,
             "{layout:?}: audio {a_dur}s vs video {v_dur}s"
         );
     }
@@ -391,13 +396,15 @@ fn batched_render_matches_single_pass() {
         let a_dur: f64 = a["duration"].as_str().unwrap().parse().unwrap();
         let v_dur = t.duration_us as f64 / 1e6;
         assert!(
-            (a_dur - v_dur).abs() < 0.05,
+            (a_dur - v_dur).abs() < AV_TOLERANCE_S,
             "batch {batch:?}: audio {a_dur}s vs video {v_dur}s"
         );
         durations.push(a_dur);
     }
     assert!(
-        durations.windows(2).all(|w| (w[0] - w[1]).abs() < 0.03),
+        durations
+            .windows(2)
+            .all(|w| (w[0] - w[1]).abs() < AV_TOLERANCE_S),
         "{durations:?}"
     );
 }
@@ -549,7 +556,7 @@ fn multi_source_edit_with_speed_text_logo_and_size_cap() {
     let a_dur: f64 = a["duration"].as_str().unwrap().parse().unwrap();
     let v_dur = t.duration_us as f64 / 1e6;
     assert!(
-        (a_dur - v_dur).abs() < 0.06,
+        (a_dur - v_dur).abs() < AV_TOLERANCE_S,
         "audio {a_dur}s vs video {v_dur}s"
     );
 
