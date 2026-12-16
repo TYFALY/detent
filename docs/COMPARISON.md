@@ -13,7 +13,7 @@ An honest comparison with OpusClip, Submagic, Vizard, Descript and CapCut, as of
 | Campaign compliance | `check_campaign` checks captions, hashtags, banned words, music and footage source | None |
 | Lag and freeze removal | Detects stream stalls three ways and cuts them out | None |
 | Thumbnails | `make_thumbnail`: picks the sharpest expressive frame with a big face, crops toward it and draws bold text beside it, with variants for A/B tests | Mostly separate tools; clippers export a cover frame at best |
-| Self-review | `inspect_video` lets Claude look at its own render and fix it before saying it's done | Not applicable |
+| Self-review | `inspect_video` lets Claude look at its own render, and `review_render` checks it for black frames, silent gaps, A/V drift and texts over the captions, so it is fixed before Claude says it's done | Not applicable |
 | Batch output | `make_shorts` makes several finished shorts in one call, each with its framing chosen from the footage, a cover and a contact sheet; one bad short doesn't stop the batch | Batch clipping is their core feature; detent now matches it locally |
 
 | Brand kits | `detent brand` / `brand_kit`: a saved look applied with `--brand` / `brand`; checked when saved | Brand kits behind paid plans |

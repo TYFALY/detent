@@ -83,8 +83,9 @@ transcript has them. Texts and inserts are placed by `offset_ms` into the clip a
 removed before them is accounted for.
 4. render_timeline(timeline_path, output_path) — use mode=preview first for a fast check; set \
 `max_size_mb` for upload limits (Instagram web: 10). Then inspect_video(output_path) and LOOK at the \
-result (framing, caption placement, text legibility, flashes) before telling the user it is done; fix \
-the EDL and re-render if anything is off. Solving another edit of the same file never overwrites an \
+result (framing, caption placement, text legibility, flashes) and run review_render(output_path, \
+timeline_path) for black frames, silent gaps, A/V drift and texts over captions before telling the \
+user it is done; fix the EDL and re-render if anything is off. Solving another edit of the same file never overwrites an \
 earlier timeline (each edit gets its own timeline_path).
 Several shorts from one file: make_shorts(index_path, shorts=[{start_ms, end_ms, headline, \
 highlight_words, thumbnail_text}, ...]) does steps 3-5 for all of them in one call with one house style \
@@ -328,6 +329,18 @@ pub struct InspectVideoParams {
     #[serde(default)]
     #[schemars(range(min = 1, max = 6))]
     pub rows: Option<u32>,
+}
+
+/// `review_render` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRenderParams {
+    /// The rendered video, typically the `output_path` of `render_timeline`.
+    pub path: String,
+    /// The `timeline_path` it was rendered from: adds the length check and
+    /// texts drawn over captions or the headline.
+    #[serde(default)]
+    pub timeline_path: Option<String>,
 }
 
 /// `fetch_broll` parameters.
@@ -1456,6 +1469,36 @@ reporting the edit as done."
             Err(e) => tool_error(format!("inspect worker failed: {e}")),
         }
     }
+
+    #[tool(
+        name = "review_render",
+        description = "Automatic QA of a finished render: black stretches (0.5 s+), silent gaps \
+(1.5 s+ under -50 dB), audio longer or shorter than the video by more than half a frame, a missing \
+audio track and, with `timeline_path`, a file that is not as long as its timeline and on-screen \
+texts drawn over the captions or the headline. Returns `ok` and a list of issues with times; \
+run it after render_timeline alongside inspect_video and fix the EDL for every issue."
+    )]
+    async fn review_render(&self, Parameters(p): Parameters<ReviewRenderParams>) -> CallToolResult {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+            let timeline = match &p.timeline_path {
+                Some(t) => Some(ResolvedTimeline::from_json(&std::fs::read_to_string(t)?)?),
+                None => None,
+            };
+            let r = detent_renderer::review::review(
+                &state.render_tools,
+                Path::new(&p.path),
+                timeline.as_ref(),
+            )?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => CallToolResult::success(vec![json_block(&v)]),
+            Ok(Err(e)) => tool_error(format!("review_render failed: {e:#}")),
+            Err(e) => tool_error(format!("review worker failed: {e}")),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1523,6 +1566,7 @@ mod tests {
             "check_campaign",
             "make_thumbnail",
             "inspect_video",
+            "review_render",
             "fetch_broll",
             "brand_kit",
             "make_shorts",

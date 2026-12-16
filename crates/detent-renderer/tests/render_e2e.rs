@@ -217,6 +217,10 @@ fn full_render_is_frame_exact() {
         (a_dur - v_dur).abs() < AV_TOLERANCE_S,
         "audio {a_dur}s vs video {v_dur}s"
     );
+
+    // The QA pass finds nothing wrong with a clean render of this timeline.
+    let r = detent_renderer::review::review(&Tools::default(), &out, Some(&t)).unwrap();
+    assert!(r.ok, "{r:?}");
 }
 
 #[test]

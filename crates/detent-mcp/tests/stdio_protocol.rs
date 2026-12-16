@@ -114,8 +114,8 @@ fn lists_tools_with_strict_schemas() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names.len(),
-        11,
-        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, make_shorts, fetch_broll, brand_kit: {names:?}"
+        12,
+        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, review_render, make_shorts, fetch_broll, brand_kit: {names:?}"
     );
     let solve = tools
         .iter()
@@ -307,6 +307,24 @@ fn index_solve_render_round_trip() {
         (Some(360), Some(360))
     );
     assert_eq!(seen["content"][1]["type"], "image");
+
+    // ...and have it checked: lengths match the timeline it came from.
+    let qa = c.call(
+        "review_render",
+        json!({"path": out.display().to_string(), "timeline_path": timeline}),
+    );
+    assert_ne!(qa["isError"], json!(true), "{qa}");
+    let q = text(&qa);
+    assert!(q["video_ms"].as_u64().unwrap() > 0, "{q}");
+    assert_eq!(q["video_ms"], q["timeline_ms"], "{q}");
+    assert!(
+        q["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["kind"] != "length_mismatch" && i["kind"] != "av_drift"),
+        "{q}"
+    );
 
     // Thumbnails: two variants, returned as images.
     let thumb = dir.path().join("cover.png");

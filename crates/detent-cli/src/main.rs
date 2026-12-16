@@ -242,6 +242,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Check a finished render for black frames, silent gaps, audio/video
+    /// drift and, with its timeline, the length and texts drawn over each
+    /// other. Exits with status 2 when it finds a problem.
+    Review {
+        /// Rendered video.
+        video: PathBuf,
+        /// The `timeline.json` it was rendered from.
+        #[arg(long)]
+        timeline: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve the MCP tools over stdio (for Claude Code / Claude Desktop).
     Mcp,
     /// Print a JSON Schema.
@@ -427,6 +440,11 @@ fn main() -> Result<()> {
                 json,
             )
         }
+        Cmd::Review {
+            video,
+            timeline,
+            json,
+        } => review(&video, timeline.as_deref(), json),
         Cmd::Thumbnail {
             index,
             out,
@@ -920,6 +938,47 @@ fn render(
     );
     if let Some(k) = m.video_kbps {
         eprintln!("  size-capped encode at {k} kbit/s video");
+    }
+    Ok(())
+}
+
+fn review(video: &Path, timeline: Option<&Path>, json: bool) -> Result<()> {
+    let timeline = timeline
+        .map(|p| -> Result<ResolvedTimeline> {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            ResolvedTimeline::from_json(&text).with_context(|| format!("reading {}", p.display()))
+        })
+        .transpose()?;
+    let r = detent_renderer::review::review(&Tools::default(), video, timeline.as_ref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+    } else {
+        let ms = |v: Option<u64>| v.map_or("-".to_owned(), |v| format!("{:.3} s", v as f64 / 1e3));
+        eprintln!(
+            "{}: video {}, audio {}",
+            r.path,
+            ms(r.video_ms),
+            ms(r.audio_ms)
+        );
+        for i in &r.issues {
+            let at = match (i.start_ms, i.end_ms) {
+                (Some(a), Some(b)) => format!("{:.2}-{:.2} s: ", a as f64 / 1e3, b as f64 / 1e3),
+                _ => String::new(),
+            };
+            eprintln!("  ✗ {at}{}", i.detail);
+        }
+        eprintln!(
+            "{}",
+            if r.ok {
+                "no problems found"
+            } else {
+                "fix the problems above and render again"
+            }
+        );
+    }
+    if !r.ok {
+        std::process::exit(2);
     }
     Ok(())
 }

@@ -56,6 +56,7 @@ detent: 5 cuts snapped into breath gaps, 0 inside words, dead air removed,
 | Five shorts in one call | `detent shorts` / `make_shorts` turns a list of moments (or the top-ranked ones) into finished shorts with one house style: dead air and fillers cut, captions, a 3-second headline, `MobilePop`, voice at -14 LUFS, and framing picked from the footage (`SpeakerFollow` for two people, a punch-in crop for one, the full frame over a blur for screens and facecams). Each short also gets a 9:16 cover and a contact sheet to review |
 | Thumbnails that get clicked | `detent thumbnail` / `make_thumbnail` ranks frames by face size, vocal reaction and exposure, skips shot changes and frozen frames, keeps the sharpest (Laplacian variance), zooms toward the face, puts 2-5 huge words on the empty side with an accent-coloured keyword, and makes up to 4 variants for YouTube's A/B test. 16:9, 9:16 covers or 1:1 |
 | Claude checks its own work | `inspect_video` returns a timestamped contact sheet of the rendered file, so the model looks at framing, captions and text before calling the edit done |
+| Automatic QA of a render | `detent review` / `review_render` decodes the finished file and reports black stretches, silent gaps, audio longer or shorter than the video, a missing audio track and, given the timeline, a wrong length and on-screen texts drawn over the captions or the headline |
 | Campaign rules | `detent check rules.json` tests the edit, the file and the caption against a paid campaign's rules (approved caption lines word for word, allowed hashtags and mentions, banned words on screen, no music, official footage only, 9:16, size) and prints the steps only a person can do |
 
 Everything runs on your machine with FFmpeg, whisper.cpp and a face detector built into the binary. The speech model downloads itself the first time you index a file. Hardware encoding (NVENC, VideoToolbox, VA-API) is detected and verified automatically.
@@ -103,7 +104,7 @@ flowchart LR
 |---|---|---|
 | `detent-core` | `MediaIndex`, `SemanticEdl` schema, streaming DSP, spring camera, caption chunker, `EdlSolver`, `ResolvedTimeline` + invariant checker | none (pure) |
 | `detent-indexer` | Decoder traits, FFmpeg streaming decoders, shot detection, face detection (pure Rust) with saliency fallback, freeze and timestamp-gap detection, contact sheets, `whisper` / `onnx` adapters | FFmpeg child processes |
-| `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview | FFmpeg child processes |
+| `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview, render QA (`review`) | FFmpeg child processes |
 | `detent-mcp` | `rmcp` stdio server with eleven tools; first-run speech-model download, stock B-roll, brand kits | stdio, HTTPS (model and B-roll downloads via `curl`) |
 | `detent-cli` | `detent index · moments · solve · render · shorts · thumbnail · brand · broll · check · doctor · mcp · schema · encoders · bench` | filesystem |
 
@@ -314,6 +315,14 @@ detent check examples/campaign.json --timeline timeline.json --video short.mp4 -
 
 `detent check` exits with status 2 when a rule fails, so it can gate an upload script. `detent schema campaign` prints the rules format; [`examples/campaign.json`](examples/campaign.json) is a complete example.
 
+### Review a render
+
+```bash
+detent review short.mp4 --timeline timeline.json
+```
+
+It decodes the file once and reports, with times: black picture for 0.5 s or more, no sound above -50 dB for 1.5 s or more, an audio track longer or shorter than the video by more than half a frame (and at least 25 ms, one AAC packet), and a file with no audio. With `--timeline` it also checks that the video is as long as the timeline (within a frame) and that no `texts` entry shares a band of the frame (upper, center, lower) with the captions, the headline (upper) or another text for more than 100 ms, since those are drawn on top of each other. `--json` prints the report; like `detent check`, it exits with status 2 when it finds a problem.
+
 ## Claude Code / Claude Desktop (MCP)
 
 ```bash
@@ -340,6 +349,7 @@ For Claude Desktop, add this to `claude_desktop_config.json`:
 | `check_campaign` | `rules_path`, optional `timeline_path`, `video_path`, `caption` | pass / fail / skipped per rule, plus the manual reminders |
 | `make_thumbnail` | `index_path`, optional `output_path`, `spec` (`text`, `highlight_words`, `accent`, `aspect`, `at_ms`, `within_ms`, `text_position`, `text_style`, `face_zoom`, `variants`) | the thumbnails as images, the chosen frame times with reasons, and `alternatives` to pass as `at_ms` |
 | `inspect_video` | `path`, optional `start_ms`, `end_ms`, grid size | a timestamped contact sheet of any video (your render) plus its duration, size and frame rate |
+| `review_render` | `path`, optional `timeline_path` | `ok`, the video, audio and timeline lengths, and each issue (`black_frames`, `silence`, `av_drift`, `no_audio`, `length_mismatch`, `text_overlap`) with its time range and what to change |
 | `make_shorts` | `index_path`, optional `shorts` (`start_ms`, `end_ms`, `headline`, `highlight_words`, `thumbnail_text`, `hook_score`, `broll`), or `count`/`min_ms`/`max_ms` to use the top moments, `style`, `brand`, `output_dir`, `quality` | per short: the video, its EDL and timeline, the framing chosen and why, the cover and a contact sheet to check; failures are listed per short |
 | `fetch_broll` | `query`, optional `count`, `orientation`, `kind` (`Video` or `Photo`), `provider`, `output_dir`, `index_path` | the downloaded files with size, length, description, author and source page, ready for `inserts` |
 | `brand_kit` | `name` and `kit` to save, `name` to show, nothing to list | the saved path, the kit, or every saved kit with its description |
@@ -523,8 +533,8 @@ cargo test --workspace
 | `detent-core` unit tests | DSP (−3 dBFS sine, chunk-size invariance, silence/breath placement, peak spacing), rational time, EDL strictness and schema, spring closed form, RDP, captions, `.ass` escaping |
 | `detent-core` property tests | spring: no overshoot, target-hull containment, monotone tracking; camera: bounded crops and exact aspect; RDP error bound; captions: order, size and weak-ending rules; **solver**: every invariant above for random indices/EDLs (5 frame rates, any aspect, ± transcript/audio), bounded cut movement, determinism |
 | `detent-indexer` | ffprobe parsing (rotation, cover art, NTSC rates), shot detector, saliency tracking (follows one of two people instead of the gap between them, and switches exactly once when the other starts moving), face tracking (a waving hand never pulls the camera off the face, one-scan false positives are ignored, a missed face holds then falls back to saliency, face-free stretches are recorded), freeze detection (picture repeats and frame-timestamp gaps, including a stall inside a still shot), **real photos** through the built-in detector (gated on `DETENT_FACE_IMAGES`), chunked ASR windowing, contact sheets, dissolve and fade-through-black detection (and no false hits on drift or slow pans); **FFmpeg integration**: a synthetic MP4 is cut at exactly frame 75 and its silent gap is found within 50 ms; a real `xfade` dissolve and `fadeblack` are each found once; **native whisper** transcribes synthesised speech (gated on `DETENT_WHISPER_MODEL`) |
-| `detent-renderer` | encoder discovery parsing, filtergraph golden tests, hinge-expression property test; **end-to-end**: index → solve (punch-in, tracking, L-cut, captions) → render has **exactly** the solved frame count, with the audio track's duration within 10 ms of the video's (with and without loudness normalisation); stream-copy preview; tampered timelines rejected; **batched rendering** (1 and 3 segments per process) gives the same frame count and A/V length as a single pass |
-| `detent-mcp` | spawns the real binary and speaks JSON-RPC over stdio: initialize, tools/list, a hallucinated field rejected, brand kits saved, listed and a bad one refused, index → validation issues → solve (two edits keep separate timelines; a path-escaping `timeline_name` is refused) → render → inspect → inspect the render → two 9:16 thumbnail variants → a `make_shorts` batch where one short fails validation and the other is still rendered |
+| `detent-renderer` | encoder discovery parsing, filtergraph golden tests, hinge-expression property test; **end-to-end**: index → solve (punch-in, tracking, L-cut, captions) → render has **exactly** the solved frame count, with the audio track's duration within 10 ms of the video's (with and without loudness normalisation); stream-copy preview; tampered timelines rejected; **batched rendering** (1 and 3 segments per process) gives the same frame count and A/V length as a single pass; **review**: log parsing, drift, length and text-overlap rules, a synthetic file's black second, 2 s silence and 200 ms audio overhang are each found once, and a clean render of the solved timeline reports nothing |
+| `detent-mcp` | spawns the real binary and speaks JSON-RPC over stdio: initialize, tools/list, a hallucinated field rejected, brand kits saved, listed and a bad one refused, index → validation issues → solve (two edits keep separate timelines; a path-escaping `timeline_name` is refused) → render → inspect → inspect the render → review it against its timeline → two 9:16 thumbnail variants → a `make_shorts` batch where one short fails validation and the other is still rendered |
 
 Tests that need FFmpeg skip with a message when it is not installed. CI runs `fmt`, `clippy -D warnings`, tests on Linux (with FFmpeg), macOS and Windows, a one-shot run of every benchmark, a Linux job that compiles the `whisper` and `onnx` adapters, and Windows MSVC and MinGW jobs that build `whisper` (the MinGW job also links and runs the native whisper test).
 
