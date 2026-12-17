@@ -185,28 +185,36 @@ pub fn text_overlaps(t: &ResolvedTimeline) -> Vec<ReviewIssue> {
         let label = format!("text \"{}\"", x.text.trim().replace('\n', " "));
         items.push((label, band, x.start_us, x.end_us));
     }
+    let overlap = |a: &(String, Band, i64, i64), b: &(String, Band, i64, i64)| {
+        let (start, end) = (a.2.max(b.2), a.3.min(b.3));
+        (a.1 == b.1 && end - start >= OVERLAP_MIN_US).then_some((start, end))
+    };
+    let issue = |a: &str, b: &str, band: Band, start: i64, end: i64| ReviewIssue {
+        kind: IssueKind::TextOverlap,
+        start_ms: Some(us_to_ms(start)),
+        end_ms: Some(us_to_ms(end)),
+        detail: format!(
+            "{a} and {b} are both in the {} band; move one (`position`) or change its timing",
+            band.name()
+        ),
+    };
+    // Caption blocks follow each other by construction, so they are never
+    // compared with each other, and a text over several blocks is one issue
+    // from its first covered block to its last, not one per block.
+    let (captions, others): (Vec<_>, Vec<_>) = items.iter().partition(|x| x.0 == "captions");
     let mut issues = Vec::new();
-    for (i, a) in items.iter().enumerate() {
-        for b in &items[i + 1..] {
-            // Caption blocks follow each other by construction.
-            if (a.0 == "captions" && b.0 == "captions") || a.1 != b.1 {
-                continue;
+    for (i, a) in others.iter().enumerate() {
+        let mut span: Option<(i64, i64)> = None;
+        for (s, e) in captions.iter().filter_map(|c| overlap(c, a)) {
+            span = Some(span.map_or((s, e), |(s0, e0)| (s0.min(s), e0.max(e))));
+        }
+        if let Some((s, e)) = span {
+            issues.push(issue("captions", &a.0, a.1, s, e));
+        }
+        for b in &others[i + 1..] {
+            if let Some((s, e)) = overlap(a, b) {
+                issues.push(issue(&a.0, &b.0, b.1, s, e));
             }
-            let (start, end) = (a.2.max(b.2), a.3.min(b.3));
-            if end - start < OVERLAP_MIN_US {
-                continue;
-            }
-            issues.push(ReviewIssue {
-                kind: IssueKind::TextOverlap,
-                start_ms: Some(us_to_ms(start)),
-                end_ms: Some(us_to_ms(end)),
-                detail: format!(
-                    "{} and {} are both in the {} band; move one (`position`) or change its timing",
-                    a.0,
-                    b.0,
-                    b.1.name()
-                ),
-            });
         }
     }
     issues
@@ -583,6 +591,33 @@ frame=  300 fps=0.0 q=-0.0 size=N/A
         assert!(o[0].detail.contains("headline \"Hook\""), "{o:?}");
         assert_eq!((o[0].start_ms, o[0].end_ms), (Some(2_000), Some(3_000)));
         assert_eq!((o[1].start_ms, o[1].end_ms), (Some(3_000), Some(4_000)));
+    }
+
+    #[test]
+    fn a_text_over_several_caption_blocks_is_one_overlap() {
+        use detent_core::edl::TextStyle;
+        use detent_core::timeline::ResolvedText;
+        let mut t = timeline();
+        let blocks = &t.captions.as_ref().unwrap().blocks;
+        assert!(blocks.len() >= 3, "the fixture needs three caption blocks");
+        let (start, end) = (blocks[0].start_us, blocks[2].end_us);
+        t.texts.push(ResolvedText {
+            text: "WAIT".into(),
+            start_us: start,
+            end_us: end,
+            position: TextPosition::Lower,
+            style: TextStyle::Bold,
+        });
+        let o = text_overlaps(&t);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(
+            (o[0].start_ms, o[0].end_ms),
+            (Some(us_to_ms(start)), Some(us_to_ms(end)))
+        );
+        assert!(
+            o[0].detail.starts_with("captions and text \"WAIT\""),
+            "{o:?}"
+        );
     }
 
     #[test]
