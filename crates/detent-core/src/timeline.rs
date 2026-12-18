@@ -479,11 +479,42 @@ impl ResolvedTimeline {
                 self.splices.len()
             ));
         }
-        if !self.output.width.is_multiple_of(2)
-            || !self.output.height.is_multiple_of(2)
-            || self.output.width == 0
+        let (ow, oh) = (self.output.width, self.output.height);
+        if ow == 0 || oh == 0 || !ow.is_multiple_of(2) || !oh.is_multiple_of(2) {
+            v.push(format!("output raster {ow}x{oh} must be non-zero and even"));
+        }
+        if let Layout::FitBlur {
+            fg_width,
+            fg_height,
+        } = self.output.layout
+            && (fg_width == 0
+                || fg_height == 0
+                || !fg_width.is_multiple_of(2)
+                || !fg_height.is_multiple_of(2)
+                || fg_width > ow
+                || fg_height > oh)
         {
-            v.push("output raster must be non-zero and even".to_owned());
+            v.push(format!(
+                "blur-fill foreground {fg_width}x{fg_height} must be non-zero, even and fit the {ow}x{oh} raster"
+            ));
+        }
+        let bad_rate = |r: FrameRate| r.num == 0 || r.den == 0;
+        if bad_rate(self.output.fps) {
+            v.push(format!(
+                "output frame rate {}/{} is not positive",
+                self.output.fps.num, self.output.fps.den
+            ));
+        }
+        for (k, src) in std::iter::once(&self.source)
+            .chain(&self.extra_sources)
+            .enumerate()
+        {
+            if bad_rate(src.fps) {
+                v.push(format!(
+                    "source {k}: frame rate {}/{} is not positive",
+                    src.fps.num, src.fps.den
+                ));
+            }
         }
         let mut t_out = 0_i64;
         let mut video_total = 0_i64;
@@ -663,5 +694,142 @@ impl ResolvedTimeline {
             v.push("logo wider than the frame".to_owned());
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::EdlSolver;
+    use crate::testkit::{synthetic_edl, synthetic_index};
+
+    fn solved() -> ResolvedTimeline {
+        let idx = synthetic_index(60_000, 7);
+        let edl = synthetic_edl(&idx, 3, 7);
+        let t = EdlSolver::default().solve(&edl, &idx).unwrap().timeline;
+        assert!(t.verify().is_empty(), "{:?}", t.verify());
+        t
+    }
+
+    fn violations(t: &ResolvedTimeline) -> String {
+        t.verify().join("; ")
+    }
+
+    #[test]
+    fn json_round_trip_keeps_a_valid_timeline() {
+        let t = solved();
+        let back = ResolvedTimeline::from_json(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+        assert_eq!(back.total_output_frames(), t.total_output_frames());
+    }
+
+    #[test]
+    fn from_json_reports_each_violation() {
+        let mut t = solved();
+        t.duration_us += 1;
+        t.splices[0].after_segment = 5;
+        let err = ResolvedTimeline::from_json(&serde_json::to_string(&t).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sum of segments"), "{err}");
+        assert!(err.contains("after_segment mismatch"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_zero_or_odd_raster() {
+        for (w, h) in [(1080, 0), (0, 1920), (1081, 1920), (1080, 1921)] {
+            let mut t = solved();
+            t.output.width = w;
+            t.output.height = h;
+            let v = violations(&t);
+            assert!(v.contains(&format!("raster {w}x{h}")), "{w}x{h}: {v}");
+        }
+    }
+
+    #[test]
+    fn rejects_zero_frame_rates() {
+        let mut t = solved();
+        t.output.fps = FrameRate { num: 30, den: 0 };
+        assert!(violations(&t).contains("output frame rate 30/0"));
+
+        let mut t = solved();
+        t.source.fps = FrameRate { num: 0, den: 1 };
+        assert!(violations(&t).contains("source 0: frame rate 0/1"));
+
+        let mut t = solved();
+        let mut extra = t.source.clone();
+        extra.fps = FrameRate { num: 25, den: 0 };
+        t.extra_sources.push(extra);
+        assert!(violations(&t).contains("source 1: frame rate 25/0"));
+    }
+
+    #[test]
+    fn blur_fill_foreground_must_fit_the_raster() {
+        let base = solved();
+        let (w, h) = (base.output.width, base.output.height);
+        for (fw, fh) in [(0, 2), (w, 0), (w + 2, h), (w, h + 2), (w - 1, h)] {
+            let mut t = base.clone();
+            t.output.layout = Layout::FitBlur {
+                fg_width: fw,
+                fg_height: fh,
+            };
+            let v = violations(&t);
+            assert!(v.contains("blur-fill foreground"), "{fw}x{fh}: {v}");
+        }
+    }
+
+    #[test]
+    fn segment_and_splice_tampering_is_caught() {
+        let mut t = solved();
+        t.segments[1].output_start_us += 1;
+        assert!(violations(&t).contains("non-monotonic"));
+
+        let mut t = solved();
+        t.segments[0].speed = 5.0;
+        assert!(violations(&t).contains("speed 5 outside"));
+
+        let mut t = solved();
+        t.segments[0].source = 3;
+        assert!(violations(&t).contains("source 3 does not exist"));
+
+        let mut t = solved();
+        t.splices[0].crossfade_us = MAX_CROSSFADE_US + 1;
+        assert!(violations(&t).contains("out of range"));
+
+        let mut t = solved();
+        t.splices.pop();
+        assert!(violations(&t).contains("splices, found"));
+    }
+
+    #[test]
+    fn output_frames_follow_speed_on_the_output_clock() {
+        let mut t = solved();
+        let n = t.segments[0].video.frames();
+        assert_eq!(t.output_frames(0), n);
+        assert_eq!(t.output_frames(99), 0);
+        t.segments[0].speed = 2.0;
+        assert!((t.output_frames(0) - n / 2).abs() <= 1);
+    }
+
+    #[test]
+    fn scale_us_is_exact_at_unit_speed_and_rounds_otherwise() {
+        assert_eq!(scale_us(1_000_001, 1.0), 1_000_001);
+        assert_eq!(scale_us(1_000_001, 2.0), 500_001);
+        assert_eq!(scale_us(100, 3.0), 33);
+    }
+
+    #[test]
+    fn has_audio_counts_sound_design_on_silent_sources() {
+        let mut t = solved();
+        t.source.has_audio = false;
+        t.extra_sources.clear();
+        t.sound = None;
+        assert!(!t.has_audio());
+        t.sound = Some(ResolvedSound {
+            sfx: Vec::new(),
+            sfx_db: -6.0,
+            music: None,
+        });
+        assert!(t.has_audio());
     }
 }
