@@ -374,6 +374,47 @@ impl MediaIndex {
                 ));
             }
         }
+        // Shots, subjects, peaks and speaker scans are binary-searched by
+        // time; out of order they silently give wrong answers.
+        let a = &self.audio;
+        let v = &self.visual;
+        for (path, sorted) in [
+            (
+                "/audio/pauses",
+                a.pauses.iter().map(|p| p.start_ms).is_sorted(),
+            ),
+            ("/audio/peaks", a.peaks.iter().map(|p| p.t_ms).is_sorted()),
+            ("/visual/shots", v.shots.iter().map(|s| s.t_ms).is_sorted()),
+            (
+                "/visual/subjects",
+                v.subjects.iter().map(|s| s.t_ms).is_sorted(),
+            ),
+            (
+                "/visual/freezes",
+                v.freezes.iter().map(|f| f.start_ms).is_sorted(),
+            ),
+            (
+                "/visual/speakers",
+                v.speakers.iter().map(|s| s.t_ms).is_sorted(),
+            ),
+        ] {
+            if !sorted {
+                issues.push(ValidationIssue::new(path, "must be sorted by time"));
+            }
+        }
+        for (name, runs) in [
+            ("faceless_ms", &v.faceless_ms),
+            ("lips_still_ms", &v.lips_still_ms),
+        ] {
+            for (i, &(a, b)) in runs.iter().flatten().enumerate() {
+                if b < a {
+                    issues.push(ValidationIssue::new(
+                        format!("/visual/{name}/{i}"),
+                        "stretch must satisfy start <= end",
+                    ));
+                }
+            }
+        }
         if let Some(v) = &self.source.video
             && (v.width == 0 || v.height == 0 || v.fps.num == 0 || v.fps.den == 0)
         {
@@ -800,5 +841,170 @@ impl MediaIndex {
                 .mean_luma(0, self.source.duration_ms)
                 .map(|l| (l * 100.0).round() / 100.0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::synthetic_index;
+
+    fn issue_paths(idx: &MediaIndex) -> Vec<String> {
+        match idx.validate() {
+            Ok(()) => Vec::new(),
+            Err(CoreError::Validation(issues)) => issues.into_iter().map(|i| i.path).collect(),
+            Err(e) => panic!("unexpected error {e}"),
+        }
+    }
+
+    fn word(start_ms: u64, end_ms: u64) -> WordToken {
+        WordToken {
+            word: "w".into(),
+            start_ms,
+            end_ms,
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn synthetic_index_is_valid_and_round_trips() {
+        let idx = synthetic_index(60_000, 7);
+        assert_eq!(issue_paths(&idx), Vec::<String>::new());
+        let back = MediaIndex::from_json(&serde_json::to_string(&idx).unwrap()).unwrap();
+        assert_eq!(back, idx);
+    }
+
+    #[test]
+    fn validate_rejects_time_series_out_of_order() {
+        let mut idx = synthetic_index(60_000, 7);
+        idx.audio.pauses.swap(0, 1);
+        idx.audio.peaks.swap(0, 1);
+        idx.visual.shots.swap(0, 1);
+        idx.visual.subjects.swap(0, 1);
+        idx.visual.speakers.swap(0, 1);
+        idx.visual.freezes = vec![
+            FreezeInterval {
+                start_ms: 5_000,
+                end_ms: 6_000,
+                still: false,
+            },
+            FreezeInterval {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                still: false,
+            },
+        ];
+        let err = MediaIndex::from_json(&serde_json::to_string(&idx).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be sorted by time"), "{err}");
+        assert_eq!(
+            issue_paths(&idx),
+            [
+                "/audio/pauses",
+                "/audio/peaks",
+                "/visual/shots",
+                "/visual/subjects",
+                "/visual/freezes",
+                "/visual/speakers",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_accepts_equal_times_and_rejects_reversed_stretches() {
+        let mut idx = synthetic_index(20_000, 3);
+        // Several subjects at one instant (multi-subject tracking) are fine.
+        let first = idx.visual.subjects[0].clone();
+        idx.visual.subjects.insert(0, first);
+        idx.visual.faceless_ms = Some(vec![(0, 0), (4_000, 3_000)]);
+        idx.visual.lips_still_ms = Some(vec![(9_000, 8_000)]);
+        assert_eq!(
+            issue_paths(&idx),
+            ["/visual/faceless_ms/1", "/visual/lips_still_ms/0"]
+        );
+    }
+
+    #[test]
+    fn validate_reports_envelope_and_word_problems() {
+        let mut idx = synthetic_index(20_000, 3);
+        idx.version = INDEX_VERSION + 1;
+        idx.audio.zcr.pop();
+        idx.audio.hop_ms = 0;
+        idx.transcript = vec![word(500, 400), word(0, MAX_WORD_MS + 1), word(100, 200)];
+        assert_eq!(
+            issue_paths(&idx),
+            [
+                "/version",
+                "/audio",
+                "/audio/hop_ms",
+                "/transcript/0",
+                "/transcript/1",
+                "/transcript",
+            ]
+        );
+    }
+
+    #[test]
+    fn word_queries_respect_guards_and_edges() {
+        let mut idx = synthetic_index(10_000, 1);
+        idx.transcript = vec![word(1_000, 1_400), word(2_000, 2_300)];
+        let r = |a: i64, b: i64| UsRange::new(a * 1_000, b * 1_000);
+        assert!(!idx.words_overlap(r(1_500, 1_900), 0));
+        assert!(idx.words_overlap(r(1_500, 1_900), 150_000));
+        assert!(idx.words_overlap(r(1_300, 1_350), 0));
+        assert_eq!(idx.speech_overlap_us(r(1_200, 2_100)), 300_000);
+        assert_eq!(
+            idx.word_containing(1_200_000, 50_000).unwrap().start_ms,
+            1_000
+        );
+        // Within `edge_us` of the word's start: not strictly inside.
+        assert!(idx.word_containing(1_030_000, 50_000).is_none());
+        assert!(idx.audio_range_is_safe(r(1_500, 1_900), 50_000));
+        assert!(!idx.audio_range_is_safe(r(1_350, 1_900), 0));
+        assert!(
+            !idx.audio_range_is_safe(r(9_000, 11_000), 0),
+            "past the end"
+        );
+    }
+
+    #[test]
+    fn envelope_lookups_stay_in_bounds() {
+        let mut idx = synthetic_index(1_000, 1);
+        idx.audio.rms_dbfs[42] = -70.0;
+        assert_eq!(idx.quietest_in(0, 1_000_000), Some(425_000));
+        // The window is clamped to the envelope and to [lo, hi].
+        assert_eq!(idx.quietest_in(5_000_000, 6_000_000), None);
+        assert_eq!(idx.quietest_in(421_000, 423_000), Some(423_000));
+        assert_eq!(idx.rms_at(425), Some(-70.0));
+        assert_eq!(idx.rms_at(1_000), None);
+
+        idx.visual.luma_per_s = vec![0.0, 1.0];
+        assert_eq!(idx.visual.mean_luma(0, 2_000), Some(0.5));
+        assert_eq!(idx.visual.mean_luma(1_500, 1_500), Some(1.0));
+        assert_eq!(idx.visual.mean_luma(9_000, 10_000), Some(1.0));
+        idx.visual.luma_per_s.clear();
+        assert_eq!(idx.visual.mean_luma(0, 1_000), None);
+    }
+
+    #[test]
+    fn subject_centre_interpolates_between_samples() {
+        let mut idx = synthetic_index(1_000, 1);
+        let at = |t_ms, x| SubjectBox {
+            t_ms,
+            x,
+            y: 0.0,
+            w: 0.2,
+            h: 0.2,
+            confidence: 1.0,
+            source: SubjectSource::Face,
+        };
+        idx.visual.subjects = vec![at(100, 0.0), at(300, 0.4)];
+        let cx = |t| idx.subject_center_at(t).unwrap().0;
+        assert!((cx(0.0) - 0.1).abs() < 1e-6, "before the first sample");
+        assert!((cx(200.0) - 0.3).abs() < 1e-6);
+        assert!((cx(900.0) - 0.5).abs() < 1e-6, "after the last sample");
+        idx.visual.subjects.clear();
+        assert!(idx.subject_center_at(0.0).is_none());
     }
 }
