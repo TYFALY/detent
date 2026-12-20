@@ -262,11 +262,7 @@ impl Renderer {
         extra_files.extend(t.logo.as_ref().map(|l| l.path.as_str()));
         let mut resolved = extra_files
             .into_iter()
-            .map(|f| {
-                let p = absolute(Path::new(f))?;
-                std::fs::metadata(&p).map_err(io_err(&p))?;
-                Ok((f.to_owned(), p))
-            })
+            .map(|f| Ok((f.to_owned(), resolve_file(f)?)))
             .collect::<Result<Vec<(String, PathBuf)>>>()?;
         // Emoji stickers are drawn from the built-in SVGs into the temp dir.
         if let Some(c) = &t.captions {
@@ -285,7 +281,7 @@ impl Renderer {
         let batch = opts.batch_segments.unwrap_or(BATCH_SEGMENTS).max(1);
         let started = Instant::now();
         let expected: i64 = t.total_output_frames();
-        let sources = source_paths(t);
+        let sources = source_paths(t)?;
 
         let mut m = if n <= batch {
             let graph = compile(t, encoder, ass);
@@ -457,12 +453,17 @@ impl Renderer {
                 "the timeline reads several source files".into(),
             ));
         }
-        let keys = keyframes(&self.info.tools, &t.source.path)?;
+        let source = resolve_file(&t.source.path)?;
+        let keys = keyframes(&self.info.tools, &source)?;
         let work = tempfile::Builder::new()
             .prefix("detent-preview-")
             .tempdir()
             .map_err(io_err(Path::new("temp dir")))?;
-        let src = t.source.path.replace('\\', "/").replace('\'', r"'\''");
+        let src = source
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', r"'\''");
         let mut list = String::from("ffconcat version 1.0\n");
         let mut drift_us = 0_i64;
         for seg in &t.segments {
@@ -520,19 +521,28 @@ pub fn has_burned_text(t: &ResolvedTimeline) -> bool {
             .is_some_and(|c| !c.blocks.is_empty() || c.headline.is_some() || !c.chapters.is_empty())
 }
 
-/// Paths of every timeline source, in `source` order.
-fn source_paths(t: &ResolvedTimeline) -> Vec<String> {
+/// Absolute paths of every timeline source, in `source` order. FFmpeg runs
+/// in a temp dir, so a relative path (a hand-edited timeline) is resolved
+/// against the caller's working directory here, like inserts and music.
+fn source_paths(t: &ResolvedTimeline) -> Result<Vec<PathBuf>> {
     std::iter::once(&t.source)
         .chain(&t.extra_sources)
-        .map(|s| s.path.clone())
+        .map(|s| resolve_file(&s.path))
         .collect()
 }
 
-fn source_input(cmd: &mut Command, input: &InputSpec, sources: &[String]) {
+/// `path` made absolute against the working directory; fails when it is missing.
+fn resolve_file(path: &str) -> Result<PathBuf> {
+    let p = absolute(Path::new(path))?;
+    std::fs::metadata(&p).map_err(io_err(&p))?;
+    Ok(p)
+}
+
+fn source_input(cmd: &mut Command, input: &InputSpec, sources: &[PathBuf]) {
     let src = sources
         .get(input.source)
         .or_else(|| sources.first())
-        .map_or("", String::as_str);
+        .map_or(Path::new(""), PathBuf::as_path);
     cmd.arg("-ss")
         .arg(format!("{:.6}", input.seek_s))
         .arg("-t")
@@ -579,7 +589,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 }
 
 /// Keyframe presentation times (µs) of the first video stream.
-fn keyframes(tools: &Tools, path: &str) -> Result<Vec<i64>> {
+fn keyframes(tools: &Tools, path: &Path) -> Result<Vec<i64>> {
     let out = Command::new(&tools.ffprobe)
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args(["packet=pts_time,flags", "-of", "csv=p=0"])
@@ -698,4 +708,75 @@ fn run_with_progress(
         video_kbps: None,
         notes: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detent_core::EdlSolver;
+    use detent_core::testkit::{synthetic_edl, synthetic_index};
+
+    /// A solved timeline whose source file is `path`.
+    fn timeline_at(path: &str) -> ResolvedTimeline {
+        let index = synthetic_index(30_000, 7);
+        let edl = synthetic_edl(&index, 2, 7);
+        let mut t = EdlSolver::default().solve(&edl, &index).unwrap().timeline;
+        t.source.path = path.into();
+        t
+    }
+
+    #[test]
+    fn relative_sources_resolve_against_the_working_directory() {
+        // Unit tests run in the crate directory, which holds `Cargo.toml`.
+        let mut t = timeline_at("Cargo.toml");
+        let mut extra = t.source.clone();
+        extra.path = "src/lib.rs".into();
+        t.extra_sources.push(extra);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            source_paths(&t).unwrap(),
+            vec![cwd.join("Cargo.toml"), cwd.join("src/lib.rs")]
+        );
+    }
+
+    #[test]
+    fn absolute_sources_are_kept() {
+        let abs = std::env::current_dir().unwrap().join("Cargo.toml");
+        let t = timeline_at(&abs.display().to_string());
+        assert_eq!(source_paths(&t).unwrap(), vec![abs]);
+    }
+
+    #[test]
+    fn a_missing_source_names_its_absolute_path() {
+        let t = timeline_at("no-such-source.mp4");
+        let err = source_paths(&t).unwrap_err().to_string();
+        let want = std::env::current_dir()
+            .unwrap()
+            .join("no-such-source.mp4")
+            .display()
+            .to_string();
+        assert!(err.contains(&want), "{err}");
+    }
+
+    #[test]
+    fn source_inputs_fall_back_to_the_first_source() {
+        let sources = [PathBuf::from("/a.mp4")];
+        let mut cmd = Command::new("ffmpeg");
+        let input = InputSpec {
+            source: 3,
+            seek_s: 1.5,
+            duration_s: 2.0,
+        };
+        source_input(&mut cmd, &input, &sources);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args, ["-ss", "1.500000", "-t", "2.000000", "-i", "/a.mp4"]);
+    }
+
+    #[test]
+    fn capped_bitrate_leaves_room_for_audio_and_has_a_floor() {
+        // 10 MB over 30 s: 75,200 kbit after overhead, 3,840 of it audio.
+        assert_eq!(capped_video_kbps(10_000_000, 30_000_000, true), 2_378);
+        assert_eq!(capped_video_kbps(10_000_000, 30_000_000, false), 2_506);
+        assert_eq!(capped_video_kbps(100_000, 600_000_000, true), 150);
+    }
 }

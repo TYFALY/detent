@@ -173,7 +173,7 @@ detent solve talk.mp4.detent/index.json examples/edl.json
 detent render talk.mp4.detent/timeline.json -o short.mp4 --preview
 ```
 
-`detent index` writes `index.json` and `grid.jpg` into `talk.mp4.detent/`. The transcript can be detent's own `[{word,start_ms,end_ms,confidence}]` JSON or the WhisperX / faster-whisper `segments[].words[]` layout. A transcript is optional, but strongly recommended, because the solver protects words.
+`detent index` writes `index.json` and `grid.jpg` into `talk.mp4.detent/`. The transcript can be detent's own `[{word,start_ms,end_ms,confidence}]` JSON or the WhisperX / faster-whisper `segments[].words[]` layout. A transcript is optional, but strongly recommended, because the solver protects words. The index records the source as an absolute path. In a hand-edited timeline, relative source, insert, music and logo paths are resolved against the directory you run `detent render` from.
 
 ### With local ML models (no C++ toolchain needed)
 
