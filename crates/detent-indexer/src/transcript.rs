@@ -51,11 +51,16 @@ impl Transcriber for StaticTranscript {
     }
 }
 
+/// A WhisperX / faster-whisper word. WhisperX leaves `start`, `end` and
+/// `score` out for words its alignment model has no characters for
+/// (numerals such as "2014" or "$5" with the English model).
 #[derive(Deserialize)]
 struct XWord {
     word: String,
-    start: f64,
-    end: f64,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
     #[serde(default, alias = "probability")]
     score: Option<f32>,
 }
@@ -63,14 +68,16 @@ struct XWord {
 #[derive(Deserialize)]
 struct XSegment {
     #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
     words: Vec<XWord>,
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum TranscriptFile {
-    Native(Vec<WordToken>),
-    Segments { segments: Vec<XSegment> },
+struct SegmentsFile {
+    segments: Vec<XSegment>,
 }
 
 /// Loads word timings produced elsewhere. Accepts detent's own
@@ -85,28 +92,90 @@ pub fn load_transcript_json(path: &Path) -> Result<Vec<WordToken>> {
 }
 
 /// Parses a transcript document (see [`load_transcript_json`]).
+///
+/// A WhisperX word without times is placed in the gap between its timed
+/// neighbours (or its segment's edges), shared evenly with any other untimed
+/// words there, with confidence 0; it is dropped when that gap is empty.
 pub fn parse_transcript_json(text: &str) -> Result<Vec<WordToken>> {
-    let file: TranscriptFile = serde_json::from_str(text).map_err(|source| IndexError::Json {
+    let json_err = |source| IndexError::Json {
         what: "transcript".into(),
         source,
-    })?;
-    let mut words = match file {
-        TranscriptFile::Native(w) => w,
-        TranscriptFile::Segments { segments } => segments
+    };
+    // Pick the layout from the top-level shape, so a malformed file reports
+    // the field that is wrong instead of "did not match any variant".
+    let mut words = if text.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<WordToken>>(text).map_err(json_err)?
+    } else {
+        serde_json::from_str::<SegmentsFile>(text)
+            .map_err(json_err)?
+            .segments
             .into_iter()
-            .flat_map(|s| s.words)
-            .filter(|w| w.end >= w.start && w.start >= 0.0)
-            .map(|w| WordToken {
-                word: w.word.trim().to_owned(),
-                start_ms: (w.start * 1_000.0).round() as u64,
-                end_ms: (w.end * 1_000.0).round() as u64,
-                confidence: w.score.unwrap_or(1.0).clamp(0.0, 1.0),
-            })
-            .collect(),
+            .flat_map(segment_words)
+            .collect()
     };
     words.retain(|w| !w.word.is_empty() && w.end_ms >= w.start_ms);
     words.sort_by_key(|w| w.start_ms);
     Ok(words)
+}
+
+/// Seconds to whole milliseconds; `None` for negative or non-finite times.
+fn secs_to_ms(s: f64) -> Option<u64> {
+    (s.is_finite() && s >= 0.0).then(|| (s * 1_000.0).round() as u64)
+}
+
+/// The words of one WhisperX segment, with untimed words interpolated.
+fn segment_words(seg: XSegment) -> Vec<WordToken> {
+    let timed = |w: &XWord| match (w.start.and_then(secs_to_ms), w.end.and_then(secs_to_ms)) {
+        (Some(s), Some(e)) if e >= s => Some((s, e)),
+        _ => None,
+    };
+    let spans: Vec<Option<(u64, u64)>> = seg.words.iter().map(timed).collect();
+    let seg_start = seg.start.and_then(secs_to_ms);
+    let seg_end = seg.end.and_then(secs_to_ms);
+    let mut out = Vec::with_capacity(seg.words.len());
+    let mut i = 0;
+    while i < seg.words.len() {
+        if let Some((start_ms, end_ms)) = spans[i] {
+            let w = &seg.words[i];
+            out.push(WordToken {
+                word: w.word.trim().to_owned(),
+                start_ms,
+                end_ms,
+                confidence: w.score.unwrap_or(1.0).clamp(0.0, 1.0),
+            });
+            i += 1;
+            continue;
+        }
+        // A run of untimed words [i, j) between two timed neighbours.
+        let j = (i..seg.words.len())
+            .find(|&k| spans[k].is_some())
+            .unwrap_or(seg.words.len());
+        let lo = if i == 0 {
+            seg_start
+        } else {
+            spans[i - 1].map(|(_, e)| e)
+        };
+        let hi = spans.get(j).copied().flatten().map(|(s, _)| s).or(seg_end);
+        if let (Some(lo), Some(hi)) = (lo, hi)
+            && hi > lo
+        {
+            let n = (j - i) as u64;
+            let step = (hi - lo) / n;
+            if step > 0 {
+                for (k, w) in seg.words[i..j].iter().enumerate() {
+                    let start_ms = lo + step * k as u64;
+                    out.push(WordToken {
+                        word: w.word.trim().to_owned(),
+                        start_ms,
+                        end_ms: start_ms + step,
+                        confidence: w.score.unwrap_or(0.0).clamp(0.0, 1.0),
+                    });
+                }
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 /// Splits a sample stream into windows of at most `max_len` samples, cutting
@@ -199,6 +268,73 @@ mod tests {
             ("hi", 120, 0.5)
         );
         assert!(parse_transcript_json("{\"nope\":1}").is_err());
+    }
+
+    #[test]
+    fn whisperx_words_without_times_fill_the_gap_between_neighbours() {
+        // WhisperX leaves numerals unaligned: no start, end or score.
+        let wx = r#"{"segments":[{"start":0.0,"end":3.0,"words":[
+            {"word":"in","start":0.10,"end":0.30,"score":0.9},
+            {"word":"2014","score":null},
+            {"word":"we","start":1.10,"end":1.30,"score":0.8},
+            {"word":"made"},{"word":"$5"},
+            {"word":"twice","start":2.00,"end":2.40,"score":0.7}]}]}"#;
+        let w = parse_transcript_json(wx).unwrap();
+        let got: Vec<(&str, u64, u64)> = w
+            .iter()
+            .map(|w| (w.word.as_str(), w.start_ms, w.end_ms))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("in", 100, 300),
+                ("2014", 300, 1_100),
+                ("we", 1_100, 1_300),
+                ("made", 1_300, 1_650),
+                ("$5", 1_650, 2_000),
+                ("twice", 2_000, 2_400),
+            ]
+        );
+        assert_eq!((w[1].confidence, w[0].confidence), (0.0, 0.9));
+    }
+
+    #[test]
+    fn untimed_words_at_segment_edges_use_the_segment_times_or_are_dropped() {
+        let wx = r#"{"segments":[
+            {"start":5.0,"end":6.0,"words":[{"word":"10"},{"word":"times","start":5.5,"end":6.0}]},
+            {"words":[{"word":"ok","start":7.0,"end":7.2},{"word":"42"}]},
+            {"start":8.0,"end":9.0,"words":[{"word":"a","start":8.0,"end":8.5},{"word":"7"},
+                                             {"word":"b","start":8.5,"end":9.0}]}]}"#;
+        let w = parse_transcript_json(wx).unwrap();
+        let got: Vec<(&str, u64, u64)> = w
+            .iter()
+            .map(|w| (w.word.as_str(), w.start_ms, w.end_ms))
+            .collect();
+        // "42" has no segment end to bound it; "7" sits in a zero-length gap.
+        assert_eq!(
+            got,
+            [
+                ("10", 5_000, 5_500),
+                ("times", 5_500, 6_000),
+                ("ok", 7_000, 7_200),
+                ("a", 8_000, 8_500),
+                ("b", 8_500, 9_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_transcripts_name_the_bad_field() {
+        let src = match parse_transcript_json(r#"[{"word":"a","start_ms":1}]"#) {
+            Err(IndexError::Json { source, .. }) => source.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(src.contains("end_ms"), "{src}");
+        let src = match parse_transcript_json(r#"{"segments":[{"words":[{"start":1.0}]}]}"#) {
+            Err(IndexError::Json { source, .. }) => source.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(src.contains("word"), "{src}");
     }
 
     #[test]
