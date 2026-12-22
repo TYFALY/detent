@@ -39,13 +39,17 @@ Ordered by how much each gap costs a new user.
 
 ## Added in the latest round
 
+- Narrated shorts: `detent narrate` / `make_narrated_short` edits a voiceover over trailers, gameplay or images, the format faceless channels cut by hand. Shots start on words and stay inside one camera shot of the source; pauses over 120 ms are shortened; zooms, recorded effects and shakes are planned from a seed so they vary like a hand edit; the music bed is set to a measured gap under the voice; the last frame loops into the first; `check_edit` flags metronomic cuts, strict zoom alternation and effects on every cut. Tested by remaking a published 25 s Short from its plan: same shots, captions and loop, bed at 14.0 dB, -14.0 LUFS, QA clean, in 74 s.
+
+## Added in the round before that
+
 - Release builds for Intel Macs, Windows on ARM and NVIDIA GPUs (CUDA, Linux and Windows x64). The new targets may fail without blocking a release. The installers pick the CUDA build only when the CUDA 12 runtime is present and the binary starts.
 - `VoiceStudio`: RNNoise neural denoise plus an expander for room echo between words. `VoiceClean` now sets its denoiser from the noise floor measured while indexing (on a noisy test clip: speech-to-noise gap 27.9 dB before, 35.1 dB after).
 - `SplitStack` with three people, and captions moved onto the divider for two people. Before this, they covered the bottom face.
 - Animated emoji: `emoji_motion` `Pop`, `Bounce`, `Wiggle`, `Float`.
 - `make_shorts` B-roll: `broll: [{query | path, at_ms}]` per short, downloaded and cut in during the same call.
 
-## Added in the round before that
+## Added two rounds before
 
 - Speech model sizes on demand, up to large-v3-turbo; GPU (Metal, CUDA, Vulkan) whisper builds, with Metal in the macOS release.
 - `VoiceClean` audio mix.
@@ -56,7 +60,7 @@ Ordered by how much each gap costs a new user.
 - Brand kits: `brand_kit` / `detent brand`, `brand` on `solve_and_validate_edl` and `make_shorts`.
 - Install: FFmpeg offered by both installers; Homebrew formula, winget manifests and optional code signing in the release workflow.
 
-## Added two rounds before
+## Added three rounds before
 
 - One-step install: `install.sh` / `install.ps1` download a release archive and verify its SHA-256; `.github/workflows/release.yml` builds Linux x64/ARM64, macOS ARM64 and Windows x64 with whisper built in on every `v*` tag.
 - Automatic speech model: the first index without a transcript downloads `ggml-base.en.bin` (or `ggml-base.bin`), checks the file's GGML header and size, and caches it.

@@ -66,6 +66,10 @@ pub enum RenderError {
         max: u64,
     },
 
+    /// A narrated short could not be made.
+    #[error("narrate: {0}")]
+    Narrate(String),
+
     /// Filesystem error.
     #[error("I/O error on {path}: {source}")]
     Io {

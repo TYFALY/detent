@@ -9,6 +9,7 @@
 //!   back to `libx264`.
 //! * [`exec`] runs FFmpeg, streams progress and reports throughput, with a
 //!   keyframe-aligned stream-copy preview path.
+//! * [`narrate`] renders voiceover-driven shorts cut on the words.
 //! * [`review`] checks a finished render for black stretches, silent gaps,
 //!   A/V drift, a wrong length and texts drawn over each other.
 
@@ -25,6 +26,7 @@ pub mod error;
 pub mod exec;
 pub mod expr;
 pub mod graph;
+pub mod narrate;
 pub mod review;
 pub mod thumbnail;
 

@@ -19,6 +19,8 @@
 //!   the model can check its own work.
 //! * `fetch_broll` — stock B-roll (Pexels / Pixabay) as local files for `inserts`.
 //! * `brand_kit` — save, read and list brand kits applied with `brand`.
+//! * `make_narrated_short` — a voiceover over B-roll, cut on the words, with
+//!   varied effects, shakes, captions, a measured music bed and a loop.
 //! * `make_shorts` — several finished shorts in one call: one house style,
 //!   framing chosen from the footage, a cover thumbnail and a contact sheet
 //!   for each.
@@ -113,6 +115,10 @@ inspect_video first. Captions in another language or corrected wording: translat
 and pass them as `caption_lines` [{start_ms, end_ms, text}] in source time (max 80 characters each). \
 If the transcript looks wrong (names, accents, noise), re-index with `model_size: small` or \
 `large-turbo`.
+Narrated Shorts (a voiceover over trailers or gameplay, no talking head): make_narrated_short. \
+Inspect each source with inspect_video first, plan one shot per line on the word it starts, mark the \
+2-6 words that should hit hard, colour names and numbers, take the bed from a trailer, and keep the \
+last line a complete sentence so the loop reads. Fix every FAIL in `report.findings`.
 6. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
 fix every failed rule and relay the reminders to the user.
 Never invent pixel coordinates or FFmpeg filters; the schema does not accept them.";
@@ -341,6 +347,129 @@ pub struct ReviewRenderParams {
     /// texts drawn over captions or the headline.
     #[serde(default)]
     pub timeline_path: Option<String>,
+}
+
+/// `make_narrated_short` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NarrateParams {
+    /// What to make: voiceover, footage, one shot per line, hits, colours,
+    /// bed and effects folder (`detent schema narrate` prints the schema).
+    pub plan: detent_core::narrate::NarratePlan,
+    /// Folder relative paths in `plan` are read from (default: the
+    /// voiceover's folder when it is absolute, else the current folder).
+    #[serde(default)]
+    pub plan_dir: Option<String>,
+    /// Where to write the short (`.mp4`). Parts, captions and the edit
+    /// manifest go next to it in `<name>.work/`.
+    pub output_path: String,
+    /// Rebuild only the sound and remux it onto `output_path` (fast; for a
+    /// level or effect change).
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Speech model size for transcribing the voiceover when `plan.words`
+    /// is empty.
+    #[serde(default)]
+    pub model_size: Option<models::ModelSize>,
+}
+
+/// What `make_narrated_short` returns.
+#[derive(Debug, Clone, Serialize)]
+pub struct NarrateResult {
+    /// Render report: output, length, measured loudness and bed level,
+    /// edit checks and notes.
+    pub report: detent_renderer::narrate::NarrateReport,
+    /// Words the edit used (after pauses were shortened), with indexes:
+    /// fix a misheard word by passing `plan.words` with the original
+    /// timings from `words_original`.
+    pub words: Vec<(usize, String, u64)>,
+    /// The voiceover's words before pauses were shortened (what
+    /// `plan.words` takes).
+    pub words_original: Vec<detent_core::narrate::NarrWord>,
+    /// Automatic QA of the file (black frames, silence, A/V drift).
+    pub review: serde_json::Value,
+    /// Timestamped contact sheet of the render.
+    pub contact_sheet_path: Option<String>,
+}
+
+/// Blocking implementation of `make_narrated_short`, shared with the CLI.
+pub fn make_narrated_short_blocking(
+    ffmpeg: &FfmpegTools,
+    render_tools: &Tools,
+    p: &NarrateParams,
+) -> anyhow::Result<NarrateResult> {
+    let vo = Path::new(&p.plan.voiceover);
+    let base = match &p.plan_dir {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()?,
+    };
+    let vo_abs = if vo.is_absolute() {
+        vo.to_path_buf()
+    } else {
+        base.join(vo)
+    };
+    let words = if p.plan.words.is_empty() {
+        let mut t = make_transcriber(AsrChoice {
+            model_size: p.model_size,
+            ..AsrChoice::default()
+        })?;
+        let out_dir = default_out_dir(&vo_abs);
+        let r = index_media_blocking(ffmpeg, &vo_abs, &out_dir, t.as_mut())?;
+        let idx = MediaIndex::from_json(&std::fs::read_to_string(&r.index_path)?)?;
+        idx.transcript
+            .iter()
+            .map(|w| detent_core::narrate::NarrWord {
+                word: w.word.trim().to_owned(),
+                start_ms: w.start_ms,
+                end_ms: w.end_ms,
+            })
+            .collect()
+    } else {
+        p.plan.words.clone()
+    };
+    let out = PathBuf::from(&p.output_path);
+    let report = detent_renderer::narrate::render(
+        render_tools,
+        &p.plan,
+        &words,
+        &base,
+        &out,
+        &detent_renderer::narrate::NarrateOptions {
+            audio_only: p.audio_only,
+        },
+    )?;
+    let used: Vec<detent_core::narrate::NarrWord> = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(&report.work_dir).join("words.json"))?,
+    )?;
+    let review = serde_json::to_value(detent_renderer::review::review(
+        render_tools,
+        Path::new(&report.output),
+        None,
+    )?)?;
+    let info = detent_indexer::probe::probe(ffmpeg, Path::new(&report.output))?;
+    let sheet_path = Path::new(&report.work_dir).join("sheet.jpg");
+    let sheet = detent_indexer::contact_sheet_range(
+        ffmpeg,
+        Path::new(&report.output),
+        0,
+        info.duration_ms,
+        (6, 3),
+        200,
+        &sheet_path,
+    )
+    .ok()
+    .map(|s| s.path);
+    Ok(NarrateResult {
+        words: used
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, w.word.clone(), w.start_ms))
+            .collect(),
+        words_original: words,
+        report,
+        review,
+        contact_sheet_path: sheet,
+    })
 }
 
 /// `fetch_broll` parameters.
@@ -1467,6 +1596,49 @@ reporting the edit as done."
             }
             Ok(Err(e)) => tool_error(format!("inspect_video failed: {e:#}")),
             Err(e) => tool_error(format!("inspect worker failed: {e}")),
+        }
+    }
+
+    #[tool(
+        name = "make_narrated_short",
+        description = "Make a faceless narrated Short: a voiceover over B-roll (trailers, gameplay, \
+images) cut on the words, 1080x1920. Give `plan.voiceover`, `plan.sources` (key -> file), and one \
+`plan.shots` entry per line: {from_word, source, at_s, focus?, framing?}. Pick at_s and focus from \
+inspect_video contact sheets of each source; the shot plays around at_s without crossing a camera \
+change (short source shots are slowed). `hits` = word indexes that land hard (impact + shake), \
+`swooshes` = turns, `flashes` = shocks, `word_colors` colours captions, `bed` takes a source's \
+music (side channel) at a measured `under_voice_db` (default 14), `sfx_dir` holds recorded \
+boom*/k*/w* effects. Pauses over 120 ms are shortened, captions pop one word at a time, zooms, \
+effects and shakes are varied like a hand edit, and the last frame loops into the first. With \
+`plan.words` empty the voiceover is transcribed: call once with a single shot to get `words` \
+(indexes for from_word), then plan the shots. Returns loudness, the measured bed level, edit \
+checks (machine-made patterns), notes (slowed shots, windows that cross a cut), an automatic QA and \
+a contact sheet: look at it and fix the plan before saying it is done."
+    )]
+    async fn make_narrated_short(
+        &self,
+        Parameters(p): Parameters<NarrateParams>,
+    ) -> CallToolResult {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            make_narrated_short_blocking(&state.ffmpeg, &state.render_tools, &p)
+        })
+        .await;
+        match res {
+            Ok(Ok(r)) => {
+                let mut content = vec![json_block(&r)];
+                if let Some(img) = r
+                    .contact_sheet_path
+                    .as_deref()
+                    .map(Path::new)
+                    .and_then(image_block)
+                {
+                    content.push(img);
+                }
+                CallToolResult::success(content)
+            }
+            Ok(Err(e)) => tool_error(format!("make_narrated_short failed: {e:#}")),
+            Err(e) => tool_error(format!("narrate worker failed: {e}")),
         }
     }
 

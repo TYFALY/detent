@@ -173,6 +173,19 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["text", "highlight_words", "at", "from", "boxed", "no_zoom"])]
         spec: Option<PathBuf>,
     },
+    /// Make a narrated short: a voiceover over B-roll, cut on the words,
+    /// with effects, shakes, captions, a measured music bed and a loop.
+    Narrate {
+        /// Plan JSON (`detent schema narrate`); relative paths in it are
+        /// read from the plan's folder.
+        plan: PathBuf,
+        /// Output `.mp4` (default: next to the plan, named after it).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Rebuild only the sound and remux it onto the existing output.
+        #[arg(long)]
+        audio_only: bool,
+    },
     /// Make several finished shorts in one go: house style, framing chosen
     /// from the footage, a cover thumbnail and a contact sheet each.
     Shorts {
@@ -344,6 +357,8 @@ enum SchemaArg {
     Campaign,
     Thumbnail,
     Shorts,
+    /// Narrated short plan (`detent narrate`).
+    Narrate,
     /// The built-in emoji and the words that trigger them.
     Emoji,
     /// Brand kit.
@@ -496,6 +511,56 @@ fn main() -> Result<()> {
             };
             thumbnail(&index, &spec, &out)
         }
+        Cmd::Narrate {
+            plan,
+            out,
+            audio_only,
+        } => {
+            let text = std::fs::read_to_string(&plan)
+                .with_context(|| format!("reading {}", plan.display()))?;
+            let parsed: detent_core::narrate::NarratePlan = serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", plan.display()))?;
+            let dir = plan
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let out = out.unwrap_or_else(|| plan.with_extension("mp4"));
+            let params = detent_mcp::NarrateParams {
+                plan: parsed,
+                plan_dir: Some(dir.display().to_string()),
+                output_path: out.display().to_string(),
+                audio_only,
+                model_size: None,
+            };
+            let r = detent_mcp::make_narrated_short_blocking(
+                &FfmpegTools::from_env(),
+                &Tools::default(),
+                &params,
+            )?;
+            let rep = &r.report;
+            eprintln!(
+                "{} | {:.2}s | {} shots | {} effects | {} | bed {} under the voice | {:.2}s of pauses cut",
+                rep.output,
+                rep.duration_s,
+                rep.shots,
+                rep.sfx,
+                rep.loudness_lufs
+                    .map_or("loudness ?".into(), |l| format!("{l:.1} LUFS")),
+                rep.bed_under_voice_db
+                    .map_or("(no bed)".into(), |d| format!("{d:.1} dB")),
+                rep.pauses_removed_s
+            );
+            for f in &rep.findings {
+                eprintln!("  {:?}  {}: {}", f.severity, f.check, f.detail);
+            }
+            for n in &rep.notes {
+                eprintln!("  note: {n}");
+            }
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
         Cmd::Shorts {
             index,
             out,
@@ -565,6 +630,7 @@ fn main() -> Result<()> {
             let s = match which {
                 SchemaArg::Edl => SemanticEdl::json_schema(),
                 SchemaArg::Shorts => schemars::schema_for!(ShortsPlan),
+                SchemaArg::Narrate => schemars::schema_for!(detent_core::narrate::NarratePlan),
                 SchemaArg::Brand => schemars::schema_for!(detent_core::brand::BrandKit),
                 SchemaArg::Emoji => {
                     let m: serde_json::Map<String, serde_json::Value> = detent_core::emoji::TABLE
