@@ -106,7 +106,7 @@ flowchart LR
 | `detent-indexer` | Decoder traits, FFmpeg streaming decoders, shot detection, face detection (pure Rust) with saliency fallback, freeze and timestamp-gap detection, contact sheets, `whisper` / `onnx` adapters | FFmpeg child processes |
 | `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview, render QA (`review`) | FFmpeg child processes |
 | `detent-mcp` | `rmcp` stdio server with eleven tools; first-run speech-model download, stock B-roll, brand kits | stdio, HTTPS (model and B-roll downloads via `curl`) |
-| `detent-cli` | `detent index · moments · solve · render · shorts · thumbnail · brand · broll · check · doctor · mcp · schema · encoders · bench` | filesystem |
+| `detent-cli` | `detent index · moments · solve · render · shorts · thumbnail · brand · broll · check · review · doctor · mcp · schema · encoders · bench` | filesystem |
 
 ## Quick start
 
@@ -312,6 +312,14 @@ detent render timeline.json -o short.mp4 --max-size-mb 9.5
 ```bash
 detent check examples/campaign.json --timeline timeline.json --video short.mp4 --caption "Acme just showed off the Widget @acme #ad"
 ```
+
+To render several timelines in one go (a set of edits solved with `-o`), list them all and give a folder:
+
+```bash
+detent render hook.json recap.json */timeline.json --out-dir renders/
+```
+
+Each one renders to `renders/<timeline name>.mp4`, with `-2`, `-3`, ... added when two timelines share a name (`a/timeline.json` and `b/timeline.json` become `timeline.mp4` and `timeline-2.mp4`); the mapping is printed as each starts. A timeline that fails to load or render is reported and the rest still render; the command then exits non-zero and names the ones that failed. `--quality`, `--encoder`, `--preview` and `--max-size-mb` apply to every file.
 
 `detent check` exits with status 2 when a rule fails, so it can gate an upload script. `detent schema campaign` prints the rules format; [`examples/campaign.json`](examples/campaign.json) is a complete example.
 

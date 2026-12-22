@@ -81,13 +81,19 @@ enum Cmd {
         #[arg(long)]
         brand: Option<String>,
     },
-    /// Render a resolved timeline.
+    /// Render a resolved timeline, or several into one folder.
     Render {
-        /// `timeline.json` from `detent solve`.
-        timeline: PathBuf,
-        /// Output `.mp4`.
-        #[arg(short, long)]
-        out: PathBuf,
+        /// `timeline.json` from `detent solve`; several render one after the
+        /// other into `--out-dir`.
+        #[arg(required = true)]
+        timeline: Vec<PathBuf>,
+        /// Output `.mp4` (one timeline).
+        #[arg(short, long, conflicts_with = "out_dir")]
+        out: Option<PathBuf>,
+        /// Output folder: each timeline renders to `<timeline name>.mp4`
+        /// (`-2`, `-3`, ... added when two names are the same).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
         /// Quality preset.
         #[arg(long, value_enum, default_value_t = QualityArg::Standard)]
         quality: QualityArg,
@@ -398,7 +404,11 @@ fn main() -> Result<()> {
             encoder,
             preview,
             max_size_mb,
-        } => render(&timeline, &out, quality, encoder, preview, max_size_mb),
+            out_dir,
+        } => {
+            let jobs = render_jobs(&timeline, out, out_dir.as_deref())?;
+            render_all(&jobs, quality, encoder, preview, max_size_mb)
+        }
         Cmd::Moments {
             index,
             count,
@@ -888,6 +898,93 @@ fn solve(
     Ok(())
 }
 
+/// Pairs each timeline with its output file: `-o` for a single timeline, or
+/// `<out_dir>/<timeline stem>.mp4`, with `-2`, `-3`, ... appended to repeated
+/// stems (several `timeline.json` from different folders) so no render
+/// overwrites another.
+fn render_jobs(
+    timelines: &[PathBuf],
+    out: Option<PathBuf>,
+    out_dir: Option<&Path>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    match (out, out_dir) {
+        (Some(out), None) => {
+            if timelines.len() != 1 {
+                bail!(
+                    "-o names one output file, but {} timelines were given; use --out-dir for several",
+                    timelines.len()
+                );
+            }
+            Ok(vec![(timelines[0].clone(), out)])
+        }
+        (None, Some(dir)) => {
+            let mut used = std::collections::HashSet::new();
+            let mut jobs = Vec::with_capacity(timelines.len());
+            for t in timelines {
+                let stem = t
+                    .file_stem()
+                    .map_or_else(|| "render".into(), |s| s.to_string_lossy().into_owned());
+                let mut name = format!("{stem}.mp4");
+                let mut n = 2;
+                while !used.insert(name.to_lowercase()) {
+                    name = format!("{stem}-{n}.mp4");
+                    n += 1;
+                }
+                jobs.push((t.clone(), dir.join(name)));
+            }
+            Ok(jobs)
+        }
+        (None, None) => {
+            bail!("say where to write the render: -o out.mp4, or --out-dir for several")
+        }
+        (Some(_), Some(_)) => bail!("pass either -o or --out-dir, not both"),
+    }
+}
+
+/// Renders every job in turn. A timeline that fails to load or render is
+/// reported and the rest still render; the command fails at the end if any
+/// did.
+fn render_all(
+    jobs: &[(PathBuf, PathBuf)],
+    quality: QualityArg,
+    encoder: EncoderArg,
+    preview: bool,
+    max_size_mb: Option<f64>,
+) -> Result<()> {
+    if let Some((_, out)) = jobs.first()
+        && let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if let [(timeline, out)] = jobs {
+        return render(timeline, out, quality, encoder, preview, max_size_mb);
+    }
+    let mut failed = Vec::new();
+    for (k, (timeline, out)) in jobs.iter().enumerate() {
+        eprintln!(
+            "[{}/{}] {} → {}",
+            k + 1,
+            jobs.len(),
+            timeline.display(),
+            out.display()
+        );
+        if let Err(e) = render(timeline, out, quality, encoder, preview, max_size_mb) {
+            eprintln!("  ✗ {e:#}");
+            failed.push(timeline.display().to_string());
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "{} of {} timelines did not render: {}",
+            failed.len(),
+            jobs.len(),
+            failed.join(", ")
+        );
+    }
+    eprintln!("rendered {} timelines", jobs.len());
+    Ok(())
+}
+
 fn render(
     timeline: &Path,
     out: &Path,
@@ -896,7 +993,10 @@ fn render(
     preview: bool,
     max_size_mb: Option<f64>,
 ) -> Result<()> {
-    let t = ResolvedTimeline::from_json(&std::fs::read_to_string(timeline)?)?;
+    let text = std::fs::read_to_string(timeline)
+        .with_context(|| format!("reading {}", timeline.display()))?;
+    let t = ResolvedTimeline::from_json(&text)
+        .with_context(|| format!("reading {}", timeline.display()))?;
     let renderer = Renderer::new(Tools::default())?;
     let opts = RenderOptions {
         quality: quality_of(quality),
@@ -1026,4 +1126,53 @@ fn check(
         std::process::exit(2);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(v: &[&str]) -> Vec<PathBuf> {
+        v.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn one_timeline_renders_to_the_named_file() {
+        let jobs = render_jobs(&paths(&["a/t.json"]), Some("x.mp4".into()), None).unwrap();
+        assert_eq!(jobs, vec![("a/t.json".into(), "x.mp4".into())]);
+    }
+
+    #[test]
+    fn out_dir_names_renders_after_timelines_without_collisions() {
+        let jobs = render_jobs(
+            &paths(&[
+                "a.mp4.detent/timeline.json",
+                "b.mp4.detent/timeline.json",
+                "hook.json",
+                "c/Timeline.json",
+            ]),
+            None,
+            Some(Path::new("renders")),
+        )
+        .unwrap();
+        let outs: Vec<_> = jobs.iter().map(|j| j.1.clone()).collect();
+        assert_eq!(
+            outs,
+            paths(&[
+                "renders/timeline.mp4",
+                "renders/timeline-2.mp4",
+                "renders/hook.mp4",
+                "renders/Timeline-3.mp4",
+            ])
+        );
+    }
+
+    #[test]
+    fn several_timelines_need_an_out_dir() {
+        let e = render_jobs(&paths(&["a.json", "b.json"]), Some("x.mp4".into()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--out-dir"), "{e}");
+        assert!(render_jobs(&paths(&["a.json"]), None, None).is_err());
+    }
 }
