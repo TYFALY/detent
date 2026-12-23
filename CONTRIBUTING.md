@@ -33,7 +33,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Optional features (`whisper`, `onnx`) are described in the README under **Feature flags**.
+Optional features (`whisper`, `onnx`) are described in [docs/INSTALL.md](docs/INSTALL.md#feature-flags-detent-indexer).
 
 ### Workspace layout
 
@@ -59,7 +59,7 @@ Guidelines:
 
 - **Keep the solver deterministic.** The same index and EDL must always give the same timeline. No randomness, wall-clock time or hash-map iteration order in solver output.
 - **Add a test with every fix or feature.** Solver changes should keep the property tests in `detent-core` passing and, where it fits, add a new invariant to them. Rendering changes should keep the exact frame-count and A/V-sync end-to-end tests green.
-- **Schema changes are API changes.** EDL fields are strict (unknown fields are rejected), so new fields need a default and docs in the README, and the files in `examples/` must still parse (`crates/detent-core/tests/examples.rs` checks them).
+- **Schema changes are API changes.** EDL fields are strict (unknown fields are rejected), so new fields need a default and docs in `docs/`, and the files in `examples/` must still parse (`crates/detent-core/tests/examples.rs` checks them).
 - **Never commit media you do not own.** Test fixtures must be generated (synthetic video, TTS voices) or freely licensed.
 - **One topic per pull request.** Small PRs get reviewed faster.
 

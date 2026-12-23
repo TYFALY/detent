@@ -6,18 +6,17 @@ An honest comparison with OpusClip, Submagic, Vizard, Descript and CapCut, as of
 
 | | detent | Hosted tools |
 |---|---|---|
-| Who picks the clip | Claude reads the transcript and the ranked `find_moments`, and picks by meaning. It can follow a brief ("the part where he admits he was wrong") | A fixed "virality score" (hook, flow, value, trend). Reviewers call it inconsistent and discard a large share of clips |
+| Who picks the clip | Your AI assistant reads the transcript and the ranked `find_moments`, and picks by meaning. It can follow a brief ("the part where he admits he was wrong") | A fixed "virality score" (hook, flow, value, trend). Reviewers call it inconsistent and discard a large share of clips |
 | Cut precision | Frame-exact, snapped into breath valleys, never inside a word, scene-flash guard, automatic J/L cuts, 15-25 ms equal-power crossfades. Verified by invariants on every solve | Cuts on transcript timestamps; jump cuts and clipped first syllables are common |
 | Privacy and cost | Runs locally. No upload, no per-minute credits, no watermark | Upload required; minutes and features gated by plan |
 | Scriptable | CLI and MCP server; strict JSON schema with JSON-pointer errors | Web UI, partial APIs |
 | Campaign compliance | `check_campaign` checks captions, hashtags, banned words, music and footage source | None |
 | Lag and freeze removal | Detects stream stalls three ways and cuts them out | None |
 | Thumbnails | `make_thumbnail`: picks the sharpest expressive frame with a big face, crops toward it and draws bold text beside it, with variants for A/B tests | Mostly separate tools; clippers export a cover frame at best |
-| Self-review | `inspect_video` lets Claude look at its own render, and `review_render` checks it for black frames, silent gaps, A/V drift and texts over the captions, so it is fixed before Claude says it's done | Not applicable |
+| Self-review | `inspect_video` lets the assistant look at its own render, and `review_render` checks it for black frames, silent gaps, A/V drift and texts over the captions, so it is fixed before it says it's done | Not applicable |
 | Batch output | `make_shorts` makes several finished shorts in one call, each with its framing chosen from the footage, a cover and a contact sheet; one bad short doesn't stop the batch | Batch clipping is their core feature; detent now matches it locally |
-
 | Brand kits | `detent brand` / `brand_kit`: a saved look applied with `--brand` / `brand`; checked when saved | Brand kits behind paid plans |
-| Emoji captions | 80 Twemoji stickers drawn into the frame (same on every machine), chosen from the words Claude emphasises, with optional pop or ding | Auto emoji (Submagic), usually from a fixed keyword list |
+| Emoji captions | 80 Twemoji stickers drawn into the frame (same on every machine), chosen from the words the assistant emphasises, with optional pop or ding | Auto emoji (Submagic), usually from a fixed keyword list |
 
 ## Where they are still better, and what to do about it
 
@@ -28,10 +27,10 @@ Ordered by how much each gap costs a new user.
 2. **Transcription quality.** `model_size` / `--model-size` picks `tiny` to `large-turbo` (whisper large-v3-turbo) and downloads it on demand. The macOS release transcribes on the GPU (Metal), and `whisper-cuda` and `whisper-vulkan` builds exist for NVIDIA and other GPUs.
    Linux x64 and Windows x64 also get NVIDIA (CUDA) builds, which the installers choose only when the CUDA 12 runtime is present and the binary starts.
    *Still open:* the GPU builds have not been tested on GPU hardware; the CUDA, Intel Mac and Windows ARM64 builds are new in the release workflow and are allowed to fail without blocking a release, so check the first tagged release for them.
-3. **AI visuals.** `fetch_broll` / `detent broll` downloads stock videos or photos from Pexels or Pixabay (free API key) for `inserts`, and `make_shorts` takes `broll: [{query, at_ms}]` per short, so Claude picks the word to illustrate and the search, and the cutaway is downloaded and placed in the same call.
+3. **AI visuals.** `fetch_broll` / `detent broll` downloads stock videos or photos from Pexels or Pixabay (free API key) for `inserts`, and `make_shorts` takes `broll: [{query, at_ms}]` per short, so your assistant picks the word to illustrate and the search, and the cutaway is downloaded and placed in the same call.
    *Still open:* generated images (hosted tools call image models); that needs an image-generation service and its key.
 4. **Captions.** Emoji stickers with four animations (`Pop`, `Bounce`, `Wiggle`, `Float`), per-word pop and ding, custom fonts and highlight colours are in. Submagic's sticker library (animated GIFs and illustrations beyond emoji) is not.
-5. **Translation and dubbing** (Descript, CapCut). `caption_lines` takes translated lines at source times, so Claude can caption a clip in another language. Dubbed voices are out of scope for a local engine.
+5. **Translation and dubbing** (Descript, CapCut). `caption_lines` takes translated lines at source times, so your assistant can caption a clip in another language. Dubbed voices are out of scope for a local engine.
 6. **Voice cleanup** (Descript Studio Sound). `VoiceClean` removes steady noise with `afftdn` set from the file's measured noise floor; `VoiceStudio` adds RNNoise (a small neural denoiser, the one OBS uses) and an expander that lowers room echo between words. Measured on a test clip with pink noise, room echo and keyboard clicks, the gap between speech and the noise floor went from 29.8 dB (untouched) to 35.1 dB (`VoiceClean`) and 38.3 dB (`VoiceStudio`); on steady hiss alone, 33.8 dB to 36.2 dB and 52.4 dB. RNNoise also colours the voice a little, so it is the choice for bad audio, not for clean audio.
    *Still open:* Studio Sound rebuilds the voice with a generative model (removing echo inside words, not just between them, and evening out the mic sound); a local model of that quality would be a large download.
 7. **Layouts.** `SpeakerFollow` cuts between faces and `SplitStack` stacks two or three people from a wide shot. Four or more people, and people filmed by separate cameras in separate files, are not stacked.
@@ -70,7 +69,7 @@ Ordered by how much each gap costs a new user.
 - Fix: a two-person wide shot (small faces) was classified as a facecam inset, so the crop stopped following anyone.
 
 - `make_thumbnail` / `detent thumbnail`: frame ranking (face size, vocal reaction, exposure, distance from cuts and freezes), Laplacian sharpness, face-aware crop, text on the empty side, accent highlights, `Stroke` or `Boxed` text, 16:9, 9:16 and 1:1, up to 4 variants, plus `alternatives` to re-run with `at_ms`.
-- `inspect_video`: Claude sees its rendered output.
+- `inspect_video`: the assistant sees its rendered output.
 - `tighten.remove_fillers`: cuts um/uh/er/hmm without clipping real words, including fillers that open a clip.
 - Fixes: texts and inserts now follow their moment when dead air is cut before them (they used to drift late by the length of the removed pauses); a second edit of the same file no longer overwrites the first edit's timeline over MCP; a requested `SpringPunchIn` lands on the clip's strongest emphasis instead of doing nothing when no file-level top peak falls inside the clip.
 

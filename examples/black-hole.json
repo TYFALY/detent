@@ -1,0 +1,74 @@
+{
+  "clips": [
+    {
+      "start_ms": 14100,
+      "end_ms": 19560,
+      "hook_score": 0.95,
+      "editorial_note": "The surprising claim opens the short."
+    },
+    {
+      "start_ms": 21450,
+      "end_ms": 23550,
+      "hook_score": 0.6,
+      "editorial_note": "The punchline."
+    },
+    {
+      "start_ms": 7500,
+      "end_ms": 12350,
+      "hook_score": 0.5,
+      "editorial_note": "The myth it kills."
+    }
+  ],
+  "tighten": {
+    "max_silence_ms": 200,
+    "remove_fillers": true
+  },
+  "motion_cues": [
+    {
+      "clip": 0,
+      "preset": "SpringPunchIn",
+      "intensity": "Strong"
+    },
+    {
+      "clip": 1,
+      "preset": "SlowCreep",
+      "intensity": "Medium"
+    },
+    {
+      "clip": 2,
+      "preset": "SpringPunchIn",
+      "intensity": "Medium"
+    }
+  ],
+  "captions": {
+    "style": "WordPunch",
+    "position": "Center"
+  },
+  "word_colors": [
+    {
+      "word": "black",
+      "color": "Yellow"
+    },
+    {
+      "word": "hole",
+      "color": "Yellow"
+    },
+    {
+      "word": "cold",
+      "color": "Blue"
+    },
+    {
+      "word": "orbiting",
+      "color": "Green"
+    }
+  ],
+  "headline": "black holes don't suck",
+  "headline_duration_ms": 3000,
+  "output": {
+    "layout": "Crop",
+    "opening_pop": true,
+    "grade": "MobilePop",
+    "audio_mix": "VoiceForward",
+    "progress_bar": true
+  }
+}

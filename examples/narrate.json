@@ -1,0 +1,130 @@
+{
+  "voiceover": "voice.wav",
+  "sources": {
+    "G": "glass.mp4",
+    "S": "saturn.mp4",
+    "V": "venus.mp4",
+    "W": "warp.mp4",
+    "B": "bh.mp4"
+  },
+  "shots": [
+    {
+      "from_word": 0,
+      "source": "G",
+      "at_s": 1.5,
+      "focus": [0.5, 0.5]
+    },
+    {
+      "from_word": 6,
+      "source": "G",
+      "at_s": 6,
+      "focus": [0.62, 0.45],
+      "tightness": 0.6
+    },
+    {
+      "from_word": 9,
+      "source": "S",
+      "at_s": 1.5,
+      "focus": [0.5, 0.5],
+      "tightness": 1.0
+    },
+    {
+      "from_word": 15,
+      "source": "S",
+      "at_s": 6,
+      "focus": [0.72, 0.55],
+      "tightness": 0.6
+    },
+    {
+      "from_word": 22,
+      "source": "V",
+      "at_s": 1.5,
+      "focus": [0.6, 0.5],
+      "tightness": 0.95
+    },
+    {
+      "from_word": 28,
+      "source": "V",
+      "at_s": 5,
+      "focus": [0.72, 0.5],
+      "tightness": 0.6
+    },
+    {
+      "from_word": 32,
+      "source": "W",
+      "at_s": 2,
+      "focus": [0.5, 0.5],
+      "tightness": 0.95
+    },
+    {
+      "from_word": 36,
+      "source": "B",
+      "at_s": 6,
+      "focus": [0.5, 0.45],
+      "tightness": 0.95
+    }
+  ],
+  "hits": [
+    7,
+    11,
+    35
+  ],
+  "swooshes": [8, 22],
+  "word_colors": {
+    "glass": "Blue",
+    "sideways": "Yellow",
+    "float": "Yellow",
+    "bathtub": "Blue",
+    "day": "Orange",
+    "year": "Orange",
+    "space": "Pink",
+    "boring": "Yellow",
+    "edits": "Yellow"
+  },
+  "sfx_dir": "sfx",
+  "seed": 5,
+  "words": [
+    { "word": "There", "start_ms": 120, "end_ms": 380 },
+    { "word": "is", "start_ms": 380, "end_ms": 530 },
+    { "word": "a", "start_ms": 530, "end_ms": 610 },
+    { "word": "planet", "start_ms": 600, "end_ms": 1090 },
+    { "word": "where", "start_ms": 1090, "end_ms": 1440 },
+    { "word": "it", "start_ms": 1440, "end_ms": 1590 },
+    { "word": "rains", "start_ms": 1590, "end_ms": 2400 },
+    { "word": "glass.", "start_ms": 2400, "end_ms": 2480 },
+    { "word": "Sideways.", "start_ms": 2480, "end_ms": 4200 },
+    { "word": "Saturn", "start_ms": 4200, "end_ms": 4620 },
+    { "word": "would", "start_ms": 4620, "end_ms": 4970 },
+    { "word": "float", "start_ms": 4970, "end_ms": 5320 },
+    { "word": "in", "start_ms": 5320, "end_ms": 5460 },
+    { "word": "a", "start_ms": 5460, "end_ms": 5540 },
+    { "word": "bathtub,", "start_ms": 5530, "end_ms": 6210 },
+    { "word": "if", "start_ms": 6210, "end_ms": 6630 },
+    { "word": "you", "start_ms": 6630, "end_ms": 6800 },
+    { "word": "could", "start_ms": 6800, "end_ms": 7050 },
+    { "word": "find", "start_ms": 7050, "end_ms": 7390 },
+    { "word": "one", "start_ms": 7390, "end_ms": 7640 },
+    { "word": "big", "start_ms": 7640, "end_ms": 8060 },
+    { "word": "enough.", "start_ms": 8060, "end_ms": 8440 },
+    { "word": "And", "start_ms": 8440, "end_ms": 8720 },
+    { "word": "on", "start_ms": 8720, "end_ms": 8950 },
+    { "word": "Venus,", "start_ms": 8950, "end_ms": 9560 },
+    { "word": "a", "start_ms": 9560, "end_ms": 9660 },
+    { "word": "day", "start_ms": 9660, "end_ms": 9970 },
+    { "word": "is", "start_ms": 9970, "end_ms": 10180 },
+    { "word": "longer", "start_ms": 10180, "end_ms": 11040 },
+    { "word": "than", "start_ms": 11040, "end_ms": 11230 },
+    { "word": "a", "start_ms": 11230, "end_ms": 11330 },
+    { "word": "year.", "start_ms": 11330, "end_ms": 11800 },
+    { "word": "Space", "start_ms": 11800, "end_ms": 12310 },
+    { "word": "is", "start_ms": 12310, "end_ms": 12460 },
+    { "word": "not", "start_ms": 12460, "end_ms": 12740 },
+    { "word": "boring.", "start_ms": 12740, "end_ms": 13600 },
+    { "word": "Your", "start_ms": 13600, "end_ms": 13850 },
+    { "word": "edits", "start_ms": 13850, "end_ms": 14160 },
+    { "word": "should", "start_ms": 14160, "end_ms": 14540 },
+    { "word": "not", "start_ms": 14540, "end_ms": 14730 },
+    { "word": "be", "start_ms": 14730, "end_ms": 14850 },
+    { "word": "either.", "start_ms": 14850, "end_ms": 15440 }
+  ]
+}
