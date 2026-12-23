@@ -715,12 +715,14 @@ fn render_audio(
 ) -> Result<(Option<f64>, Option<f64>)> {
     let total = (n.end_s * SR as f64).round() as usize;
     // Voice chain: detent's VoiceStudio (RNNoise + echo expander) when this
-    // FFmpeg has arnndn, else VoiceClean's FFT denoiser.
+    // FFmpeg has arnndn, else VoiceClean's FFT denoiser. arnndn fills a last
+    // block shorter than 480 samples with full-scale garbage (a pop at the
+    // end of the voice), so the input is padded to whole blocks first.
     let studio = FfmpegInfo::probe(tools.clone()).is_ok_and(|i| i.supports_voice_studio());
     let chain = if studio {
         let (name, bytes) = crate::graph::VOICE_MODEL;
         std::fs::write(work.join(name), bytes).map_err(io_err(work))?;
-        "highpass=f=80,aformat=sample_fmts=fltp,arnndn=m=voice.rnnn:mix=0.9,agate=threshold=0.02:ratio=2:range=0.25:attack=5:release=250:knee=4,"
+        "highpass=f=80,aformat=sample_fmts=fltp,asetnsamples=n=480:p=1,arnndn=m=voice.rnnn:mix=0.9,agate=threshold=0.02:ratio=2:range=0.25:attack=5:release=250:knee=4,"
     } else {
         "highpass=f=80,afftdn=nr=20:nf=-45,"
     };

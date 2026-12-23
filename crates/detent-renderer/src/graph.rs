@@ -706,12 +706,16 @@ acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,",
         // to the graph as `voice.rnnn`), 10% of the dry signal mixed back so
         // the voice keeps its air; a 2:1 expander under -34 dBFS that takes
         // at most 12 dB off the echo tail between words; then VoiceClean's
-        // de-esser, presence and compressor.
-        AudioMix::VoiceStudio => "highpass=f=80,arnndn=m=voice.rnnn:mix=0.9,\
+        // de-esser, presence and compressor. `arnndn` works in 480-sample
+        // blocks and fills a short last one with full-scale garbage (an
+        // audible pop), so the input is padded to whole blocks first.
+        AudioMix::VoiceStudio => {
+            "highpass=f=80,asetnsamples=n=480:p=1,arnndn=m=voice.rnnn:mix=0.9,\
 agate=threshold=0.02:ratio=2:range=0.25:attack=5:release=250:knee=4,\
 deesser=i=0.4:f=0.5,equalizer=f=3000:t=q:w=1.2:g=2,\
 acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,"
-            .to_owned(),
+                .to_owned()
+        }
     }
 }
 
@@ -933,6 +937,47 @@ mod tests {
     use detent_core::timeline::{
         FrameRange, OutputFormat, ResolvedSegment, Splice, TIMELINE_VERSION, TimelineSource,
     };
+
+    /// `arnndn` fills a last block shorter than 480 samples with garbage. Runs the real filter on a length that is not a multiple of
+    /// 480 whose last 0.2 s are silent; the end has to stay silent.
+    #[test]
+    fn voice_studio_leaves_no_pop_at_the_end() {
+        let tools = crate::Tools::default();
+        if !crate::FfmpegInfo::probe(tools.clone()).is_ok_and(|i| i.supports_voice_studio()) {
+            eprintln!("skipped: no FFmpeg with arnndn");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(VOICE_MODEL.0), VOICE_MODEL.1).unwrap();
+        let chain = voice_chain(AudioMix::VoiceStudio, None);
+        let af = format!("{}anull", chain);
+        let out = std::process::Command::new(&tools.ffmpeg)
+            .current_dir(dir.path())
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=0.3*sin(2*PI*220*t)*lt(t\\,0.8):s=48000:d=1,atrim=end_sample=48101,apad=whole_len=48101")
+            .args(["-af", &af, "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let x: Vec<f32> = out
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert!(x.len() >= 48_000, "{} samples", x.len());
+        // The garbage is NaN in float audio, so a plain peak would miss it.
+        let tail = &x[x.len() - 480..];
+        assert!(
+            tail.iter().all(|v| v.is_finite() && v.abs() < 0.01),
+            "the last 10 ms are not silent"
+        );
+    }
 
     fn kf(t_us: i64, x: f64, w: f64) -> CropKeyframe {
         CropKeyframe {
@@ -1253,7 +1298,9 @@ mod tests {
         t.output.audio_mix = AudioMix::VoiceStudio;
         let f = compile(&t, Encoder::Libx264, None).filter;
         assert!(
-            f.contains("[achain]highpass=f=80,arnndn=m=voice.rnnn:mix=0.9,agate="),
+            f.contains(
+                "[achain]highpass=f=80,asetnsamples=n=480:p=1,arnndn=m=voice.rnnn:mix=0.9,agate="
+            ),
             "{f}"
         );
         assert!(
