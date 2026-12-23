@@ -56,7 +56,8 @@ pub struct NarratePlan {
     #[schemars(length(min = 1))]
     pub shots: Vec<NarrShot>,
     /// Words (indexes) that land hard: an impact sound and a screen shake
-    /// on the cut there. Leave empty and the strongest shot starts are
+    /// on the cut there. The opening frame always gets one, so word 0 and
+    /// repeats add nothing. Leave empty and the strongest shot starts are
     /// picked (coloured words, at most one every 3 s).
     #[serde(default)]
     pub hits: Vec<usize>,
@@ -356,6 +357,12 @@ pub fn validate(plan: &NarratePlan, words: &[NarrWord]) -> Vec<ValidationIssue> 
                 "words must be in time order",
             ));
         }
+    }
+    if plan.shots.is_empty() {
+        v.push(ValidationIssue::new(
+            "/shots",
+            "give at least one shot (the first starts on word 0)",
+        ));
     }
     if plan.shots.first().is_some_and(|s| s.from_word != 0) {
         v.push(ValidationIssue::new(
@@ -745,8 +752,15 @@ pub fn resolve(
     } else {
         plan.hits.clone()
     };
+    // Frame 0 always opens on a hit; word 0 and repeated words would
+    // stack a second boom and shake on one already there.
     let mut hit_t: Vec<f64> = vec![0.0];
-    hit_t.extend(hit_words.iter().map(|&w| ws(words, w)));
+    let mut seen = vec![false; words.len()];
+    for &w in &hit_words {
+        if w != 0 && !std::mem::replace(&mut seen[w], true) {
+            hit_t.push(ws(words, w));
+        }
+    }
     let swoosh_t: Vec<f64> = plan.swooshes.iter().map(|&w| ws(words, w)).collect();
     let flashes: Vec<f64> = plan.flashes.iter().map(|&w| ws(words, w)).collect();
     let mut cues = Vec::new();
@@ -1207,6 +1221,37 @@ mod tests {
         assert!(doc.contains("Comment: 0,0:00:00.00"));
         assert!(doc.contains(r"\c&H3030FF&}RELOAD"));
         assert!(doc.contains(r"\fs150"));
+    }
+
+    #[test]
+    fn a_plan_without_shots_is_rejected_up_front() {
+        let w = words(5, 300);
+        let p = plan(&[]);
+        let v = validate(&p, &w);
+        assert!(v.iter().any(|i| i.path == "/shots"), "{v:?}");
+        let c = SfxCounts::default();
+        assert!(matches!(
+            resolve(&p, &w, 2.0, &facts(), &[], c),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn word_zero_and_repeated_hits_do_not_stack_on_one_beat() {
+        let w = words(40, 300);
+        let mut p = plan(&[0, 3, 7, 12, 15, 21, 26, 30, 36]);
+        p.hits = vec![0, 12, 12, 26];
+        let c = SfxCounts {
+            hits: 2,
+            swooshes: 0,
+            whooshes: 0,
+        };
+        let n = resolve(&p, &w, 12.2, &facts(), &[], c).unwrap();
+        let mut at: Vec<f64> = n.shakes.iter().map(|k| k.at_s).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at, vec![0.0, ws(&w, 12), ws(&w, 26)]);
+        let hits = n.sfx.iter().filter(|c| c.family == SfxFamily::Hit).count();
+        assert_eq!(hits, 3);
     }
 
     #[test]
