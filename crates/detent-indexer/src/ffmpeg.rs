@@ -306,3 +306,197 @@ impl FrameSource for FfmpegFrames {
         self.stream.finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn tools() -> Option<FfmpegTools> {
+        let tools = FfmpegTools::from_env();
+        if tools.available() {
+            Some(tools)
+        } else {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            None
+        }
+    }
+
+    /// Writes `secs` of a 440 Hz tone at 16 kHz mono as a WAV file.
+    fn tone(tools: &FfmpegTools, dir: &Path, secs: u32) -> PathBuf {
+        let out = dir.join("tone.wav");
+        let status = Command::new(&tools.ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=f=440:r=16000:d={secs}"))
+            .args(["-ac", "1", "-c:a", "pcm_s16le"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        out
+    }
+
+    #[test]
+    fn decode_range_puts_seek_and_duration_before_the_input() {
+        let tools = FfmpegTools {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+        };
+        let full = args(&base_command(
+            &tools,
+            Path::new("a.mp4"),
+            DecodeRange::default(),
+        ));
+        assert_eq!(
+            full,
+            ["-nostdin", "-hide_banner", "-v", "error", "-i", "a.mp4"]
+        );
+
+        let range = DecodeRange {
+            start_ms: 1_234,
+            duration_ms: Some(500),
+        };
+        let cut = args(&base_command(&tools, Path::new("a.mp4"), range));
+        assert_eq!(
+            cut,
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-ss",
+                "1.234",
+                "-t",
+                "0.500",
+                "-i",
+                "a.mp4"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_binary_names_the_path_and_the_override() {
+        let tools = FfmpegTools {
+            ffmpeg: "/nonexistent/detent-ffmpeg".into(),
+            ffprobe: "/nonexistent/detent-ffprobe".into(),
+        };
+        assert!(!tools.available());
+        let err = FfmpegPcm::spawn(&tools, Path::new("a.wav"), 16_000).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, IndexError::ToolNotFound { tool: "ffmpeg", .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("/nonexistent/detent-ffmpeg"), "{msg}");
+        assert!(msg.contains("DETENT_FFMPEG"), "{msg}");
+        assert!(matches!(
+            tools.version(),
+            Err(IndexError::ToolNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn pcm_decodes_every_sample_in_odd_sized_reads() {
+        let Some(tools) = tools() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = tone(&tools, dir.path(), 2);
+        let mut pcm = FfmpegPcm::spawn(&tools, &wav, 16_000).unwrap();
+        // 1001 does not divide 32000, so the last read is short.
+        let mut buf = vec![0.0_f32; 1_001];
+        let (mut total, mut peak) = (0_usize, 0.0_f32);
+        loop {
+            let n = pcm.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            peak = buf[..n].iter().fold(peak, |p, s| p.max(s.abs()));
+        }
+        assert_eq!(total, 32_000);
+        assert_eq!(pcm.bytes_read(), 32_000 * 4);
+        assert!((0.05..=1.0).contains(&peak), "peak {peak}");
+        pcm.close().unwrap();
+    }
+
+    #[test]
+    fn frames_are_scaled_and_counted_within_a_range() {
+        let Some(tools) = tools() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mkv");
+        let status = Command::new(&tools.ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=red:s=64x48:r=10:d=3")
+            .args(["-c:v", "ffv1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let range = DecodeRange {
+            start_ms: 1_000,
+            duration_ms: Some(1_000),
+        };
+        let mut src = FfmpegFrames::spawn(&tools, &clip, 16, 12, range, None).unwrap();
+        assert_eq!((src.width(), src.height()), (16, 12));
+        let mut frame = RgbFrame::new(1, 1);
+        let mut count = 0;
+        while src.next_frame(&mut frame).unwrap() {
+            assert_eq!((frame.width, frame.height), (16, 12));
+            assert_eq!(frame.data.len(), RgbFrame::byte_len(16, 12));
+            let [r, g, b] = frame.data.as_chunks::<3>().0[0];
+            assert!(r > 200 && g < 60 && b < 60, "{r} {g} {b}");
+            count += 1;
+        }
+        assert_eq!(count, 10);
+        assert_eq!(src.bytes_read(), 10 * RgbFrame::byte_len(16, 12) as u64);
+        src.close().unwrap();
+
+        // Sampling at 2 fps over the whole clip gives 6 frames.
+        let mut src =
+            FfmpegFrames::spawn(&tools, &clip, 16, 12, DecodeRange::default(), Some(2.0)).unwrap();
+        let mut count = 0;
+        while src.next_frame(&mut frame).unwrap() {
+            count += 1;
+        }
+        assert_eq!(count, 6);
+        src.close().unwrap();
+    }
+
+    #[test]
+    fn a_failed_decode_reports_the_exit_status_and_stderr() {
+        let Some(tools) = tools() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let bogus = dir.path().join("not-media.mp4");
+        std::fs::write(&bogus, b"this is not a media file").unwrap();
+        let mut pcm = FfmpegPcm::spawn(&tools, &bogus, 16_000).unwrap();
+        let mut buf = [0.0_f32; 64];
+        assert_eq!(pcm.read(&mut buf).unwrap(), 0);
+        let err = pcm.close().unwrap_err();
+        match &err {
+            IndexError::ToolFailed { tool, stderr, .. } => {
+                assert_eq!(*tool, "ffmpeg");
+                assert!(!stderr.is_empty(), "{err}");
+                assert!(stderr.len() <= STDERR_TAIL, "{}", stderr.len());
+            }
+            other => panic!("expected ToolFailed, got {other}"),
+        }
+    }
+
+    #[test]
+    fn dropping_an_unfinished_decoder_does_not_hang() {
+        let Some(tools) = tools() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = tone(&tools, dir.path(), 30);
+        let mut pcm = FfmpegPcm::spawn(&tools, &wav, 16_000).unwrap();
+        let mut buf = [0.0_f32; 256];
+        assert_eq!(pcm.read(&mut buf).unwrap(), 256);
+        // 30 s of f32 PCM is far larger than a pipe buffer: the child is
+        // blocked writing, and only the kill in Drop lets this return.
+        drop(pcm);
+    }
+}
