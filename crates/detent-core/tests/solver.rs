@@ -708,6 +708,34 @@ fn j_l_downgraded_when_speech_is_continuous_on_both_sides() {
 }
 
 #[test]
+fn picture_side_j_cut_into_the_start_of_the_file_keeps_audio_inside_it() {
+    // At 24 fps, frames 62..67 last 1 µs longer than frames 0..5: the audio of
+    // a clip that starts at 0 must not be pushed to -1 µs.
+    let idx = index(
+        &[
+            ("Hi", 50, 400),
+            ("there", 450, 1_200),
+            ("friend.", 1_250, 2_200),
+            ("This", 3_000, 3_250),
+        ],
+        8_000,
+        FrameRate::new(24, 1).unwrap(),
+    );
+    let mut e = edl(vec![clip(450, 2_600), clip(0, 1_200)]);
+    e.audio_transitions.push(AudioTransition {
+        after_clip: 0,
+        kind: TransitionKind::AutoJCut,
+        offset_ms: Some(210),
+    });
+    let res = EdlSolver::default().solve(&e, &idx).unwrap();
+    let t = &res.timeline;
+    assert!(t.verify().is_empty(), "{:?}", t.verify());
+    assert_eq!(t.segments[0].video.end_frame, 67);
+    assert_eq!(t.segments[1].video.start_frame, 5);
+    assert_eq!(t.segments[1].audio.start_us, 0);
+}
+
+#[test]
 fn continuous_speech_moves_the_picture_when_no_face_is_on_screen() {
     // Same splice as above, but the face detector saw nobody from 2.5 s to
     // 3.8 s (a screen, a wide shot): the held frames show no lips, so the

@@ -1422,7 +1422,10 @@ impl EdlSolver {
                     && nb.frames() >= min_frames
                     && !crosses_shot(ia, a.end_frame..na.end_frame)
                     && lips_ok(ia, UsRange::new(a.end_us, na.end_us)))
-                .then(|| (na.end_us - a.end_us, na, nb))
+                // Frame times are rounded to the µs, so `d` frames can last 1 µs
+                // longer at `a`'s end than at `b`'s start. Cap the offset so
+                // `b`'s audio never starts before its file does.
+                .then(|| ((na.end_us - a.end_us).min(nb.start_us), na, nb))
             }
             TransitionKind::AutoLCut => {
                 let na = FrameRange::new(a.start_frame, a.end_frame - d, fps);

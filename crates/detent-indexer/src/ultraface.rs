@@ -234,7 +234,7 @@ impl Gray {
                 n += 1;
             }
         }
-        (n > 0).then(|| sum as f32 / n as f32)
+        (n > 0).then_some(sum as f32 / n as f32)
     }
 }
 
