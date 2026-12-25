@@ -71,7 +71,7 @@ impl Default for FrameRate {
     }
 }
 
-/// Round-half-away-from-zero integer division for `i128`.
+/// Integer division for `i128`, rounding halves toward +∞.
 fn div_round(n: i128, d: i128) -> i128 {
     if d == 0 {
         return 0;
@@ -81,8 +81,11 @@ fn div_round(n: i128, d: i128) -> i128 {
     if r * 2 >= d { q + 1 } else { q }
 }
 
-/// Converts milliseconds to microseconds.
+/// Converts milliseconds to microseconds, saturating at `i64::MAX`.
 pub const fn ms_to_us(ms: u64) -> i64 {
+    if ms > i64::MAX as u64 {
+        return i64::MAX;
+    }
     (ms as i64).saturating_mul(US_PER_MS)
 }
 
@@ -155,5 +158,17 @@ mod tests {
         assert_eq!(ms_to_us(1_500), 1_500_000);
         assert_eq!(us_to_ms(1_499_600), 1_500);
         assert_eq!(us_to_ms(-5), 0);
+        // Huge millisecond values saturate instead of wrapping negative.
+        assert_eq!(ms_to_us(u64::MAX), i64::MAX);
+        assert_eq!(ms_to_us(1 << 63), i64::MAX);
+        assert_eq!(ms_to_us(i64::MAX as u64), i64::MAX);
+    }
+
+    #[test]
+    fn halves_round_up() {
+        let fps = FrameRate::new(2_000_000, 1).unwrap();
+        // Frame 1 starts at exactly 0.5 µs.
+        assert_eq!(fps.frame_to_us(1), 1);
+        assert_eq!(fps.frame_to_us(-1), 0);
     }
 }
