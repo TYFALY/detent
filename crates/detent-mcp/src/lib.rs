@@ -415,7 +415,7 @@ pub fn make_narrated_short_blocking(
         })?;
         let out_dir = default_out_dir(&vo_abs);
         let r = index_media_blocking(ffmpeg, &vo_abs, &out_dir, t.as_mut())?;
-        let idx = MediaIndex::from_json(&std::fs::read_to_string(&r.index_path)?)?;
+        let idx = read_index(&r.index_path).map_err(anyhow::Error::msg)?;
         idx.transcript
             .iter()
             .map(|w| detent_core::narrate::NarrWord {
@@ -996,7 +996,7 @@ fn image_block(path: &Path) -> Option<ContentBlock> {
 
 fn read_index(path: &str) -> Result<MediaIndex, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
-    MediaIndex::from_json(&text).map_err(|e| e.to_string())
+    MediaIndex::from_json(&text).map_err(|e| format!("reading {path}: {e}"))
 }
 
 /// How to obtain word timings while indexing.
@@ -1753,6 +1753,19 @@ mod tests {
         assert!(schema.contains("SpringPunchIn"));
         assert!(schema.contains("AutoJCut"));
         assert!(schema.contains("\"additionalProperties\":false"));
+    }
+
+    #[test]
+    fn index_read_errors_name_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let bad = d.path().join("extra.json");
+        std::fs::write(&bad, "{").unwrap();
+        let bad = bad.to_string_lossy().into_owned();
+        let e = read_index(&bad).unwrap_err();
+        assert!(e.starts_with(&format!("reading {bad}: ")), "{e}");
+        let missing = d.path().join("missing.json").to_string_lossy().into_owned();
+        let e = read_indexes(&missing, &[]).unwrap_err();
+        assert!(e.starts_with(&format!("reading {missing}: ")), "{e}");
     }
 
     #[test]

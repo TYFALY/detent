@@ -799,8 +799,8 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn read_index_file(p: &Path) -> Result<MediaIndex> {
-    MediaIndex::from_json(&std::fs::read_to_string(p)?)
-        .with_context(|| format!("reading {}", p.display()))
+    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+    MediaIndex::from_json(&text).with_context(|| format!("reading {}", p.display()))
 }
 
 fn quality_of(q: QualityArg) -> Quality {
@@ -824,9 +824,7 @@ struct ShortsPlan {
 }
 
 fn thumbnail(index: &Path, spec: &detent_core::thumbnail::ThumbnailSpec, out: &Path) -> Result<()> {
-    let idx = MediaIndex::from_json(
-        &std::fs::read_to_string(index).with_context(|| format!("reading {}", index.display()))?,
-    )?;
+    let idx = read_index_file(index)?;
     let report = detent_renderer::thumbnail::make_thumbnails(&Tools::default(), &idx, spec, out)?;
     for t in &report.thumbnails {
         println!(
@@ -1200,6 +1198,18 @@ mod tests {
 
     fn paths(v: &[&str]) -> Vec<PathBuf> {
         v.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn index_read_errors_name_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing.json");
+        let e = format!("{:#}", read_index_file(&missing).unwrap_err());
+        assert!(e.contains(&missing.display().to_string()), "{e}");
+        let bad = d.path().join("bad.json");
+        std::fs::write(&bad, "{").unwrap();
+        let e = format!("{:#}", read_index_file(&bad).unwrap_err());
+        assert!(e.contains(&bad.display().to_string()), "{e}");
     }
 
     #[test]
