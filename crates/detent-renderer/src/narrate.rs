@@ -1102,6 +1102,77 @@ mod tests {
     }
 
     #[test]
+    fn moving_average_is_centred_and_keeps_its_level_at_the_edges() {
+        // 10 ms window = 480 samples; a constant stays exact to the ends.
+        assert!(
+            movavg(&[0.3; 2_000], 0.01)
+                .iter()
+                .all(|v| (v - 0.3).abs() < 1e-12)
+        );
+        // A step is half-way exactly at the step: the window is centred.
+        let mut step = vec![0.0; 1_000];
+        step.extend(vec![1.0; 1_000]);
+        let m = movavg(&step, 0.01);
+        assert!((m[1_000] - 241.0 / 481.0).abs() < 1e-12, "{}", m[1_000]);
+        assert_eq!(m[700], 0.0);
+        assert_eq!(m[1_300], 1.0);
+        // A window shorter than one sample is the signal itself.
+        assert_eq!(movavg(&[1.0, 2.0, 3.0], 0.0), vec![1.0, 2.0, 3.0]);
+        assert!(movavg(&[], 0.4).is_empty());
+    }
+
+    #[test]
+    fn median_of_nothing_is_zero() {
+        assert_eq!(median(Vec::new()), 0.0);
+        assert_eq!(median(vec![5.0, -1.0, 3.0]), 3.0);
+        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), 3.0);
+    }
+
+    #[test]
+    fn place_mixes_with_gain_and_clips_to_the_buffer() {
+        let mut buf = vec![[1.0, 1.0]; SR];
+        let clip = vec![[0.25, -0.5]; SR / 10];
+        // +6.0206 dB doubles; the clip starts 0.5 s in.
+        place(&mut buf, &clip, 0.5, 20.0 * 2f64.log10());
+        assert_eq!(buf[SR / 2 - 1], [1.0, 1.0]);
+        assert!((buf[SR / 2][0] - 1.5).abs() < 1e-12 && (buf[SR / 2][1]).abs() < 1e-12);
+        assert_eq!(buf[SR / 2 + SR / 10], [1.0, 1.0]);
+        // Starting before 0 drops the head; running past the end drops the tail.
+        let mut buf = vec![[0.0; 2]; 100];
+        let ramp: Stereo = (0..200).map(|i| [f64::from(i), 0.0]).collect();
+        place(&mut buf, &ramp, -50.0 / SR as f64, 0.0);
+        assert_eq!(buf[0][0], 50.0);
+        assert_eq!(buf[99][0], 149.0);
+    }
+
+    #[test]
+    fn bed_gap_measures_only_while_speaking() {
+        let n = SR * 2;
+        let vo = vec![[0.5; 2]; n];
+        // The bed is 20 dB under the voice while speaking (first second)
+        // and as loud as the voice in the pause, which must not count.
+        let mut bed = vec![[0.05; 2]; n / 2];
+        bed.extend(vec![[0.5; 2]; n / 2]);
+        let mut speaking = vec![true; n / 2];
+        speaking.extend(vec![false; n / 2]);
+        let g = bed_gap(&vo, &bed, &speaking);
+        assert!((g - 20.0).abs() < 0.01, "{g}");
+        // No speech at all: nothing to measure.
+        assert_eq!(bed_gap(&vo, &bed, &vec![false; n]), 0.0);
+    }
+
+    #[test]
+    fn remap_interpolates_and_holds_past_the_ends() {
+        let map = [(0.0, 0.0), (1.0, 0.5), (2.0, 1.5)];
+        assert_eq!(remap(&map, 0.5), 0.25);
+        assert_eq!(remap(&map, 1.5), 1.0);
+        assert_eq!(remap(&map, 1.0), 0.5);
+        assert_eq!(remap(&map, -1.0), 0.0);
+        assert_eq!(remap(&map, 9.0), 1.5);
+        assert_eq!(remap(&[], 3.0), 3.0);
+    }
+
+    #[test]
     fn zoom_expression_eases() {
         assert_eq!(zoom_expr((1.0, 1.07), 0, 30), "1.0000+(0.0700)*(on/30)");
         assert!(zoom_expr((1.1, 1.0), 1, 30).contains("pow(1-(on/30),3)"));
