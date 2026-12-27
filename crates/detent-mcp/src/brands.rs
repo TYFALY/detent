@@ -43,9 +43,10 @@ pub fn save_in(dir: &Path, name: &str, kit: &BrandKit) -> anyhow::Result<PathBuf
     if !valid_name(name) {
         anyhow::bail!("brand kit names are 1-40 letters, digits, - or _ (got {name:?})");
     }
-    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_string_pretty(kit)?)?;
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&path, serde_json::to_string_pretty(kit)?))
+        .map_err(|e| anyhow::anyhow!("saving brand kit {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -97,7 +98,7 @@ pub fn load_in(dir: &Path, name_or_path: &str) -> anyhow::Result<BrandKit> {
             }
         )
     })?;
-    Ok(BrandKit::from_json(&text)?)
+    BrandKit::from_json(&text).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))
 }
 
 /// [`save_in`] the default folder.
@@ -141,5 +142,32 @@ mod tests {
         assert_eq!(load_in(d.path(), &p.to_string_lossy()).unwrap(), kit);
         let e = load_in(d.path(), "nope").unwrap_err().to_string();
         assert!(e.contains("saved kits: acme, broken"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_kit_names_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let broken = d.path().join("broken.json");
+        std::fs::write(&broken, "{").unwrap();
+        for by in ["broken", &*broken.to_string_lossy()] {
+            let e = load_in(d.path(), by).unwrap_err().to_string();
+            assert!(e.contains(&broken.display().to_string()), "{e}");
+            assert!(e.contains("brand kit"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_names_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        // A file where the folder should be: the folder cannot be created.
+        let blocked = d.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let kit = BrandKit::from_json("{}").unwrap();
+        let e = save_in(&blocked, "acme", &kit).unwrap_err().to_string();
+        assert!(e.contains("saving brand kit"), "{e}");
+        assert!(
+            e.contains(&blocked.join("acme.json").display().to_string()),
+            "{e}"
+        );
     }
 }
