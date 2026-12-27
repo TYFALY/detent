@@ -111,8 +111,17 @@ pub fn laplacian_variance(gray: &[u8], w: usize, h: usize) -> f64 {
     sum2 / n - mean * mean
 }
 
-/// Decodes one grey frame at `t_ms` and returns its sharpness.
-fn sharpness_at(tools: &Tools, src: &Path, t_ms: u64, src_w: u32, src_h: u32) -> Result<f64> {
+/// Decodes one grey frame at `t_ms` and returns its sharpness, or `None`
+/// when there is no frame there (the video stream ends before the file
+/// does, as when the audio runs longer). FFmpeg exits cleanly and writes
+/// nothing in that case.
+fn sharpness_at(
+    tools: &Tools,
+    src: &Path,
+    t_ms: u64,
+    src_w: u32,
+    src_h: u32,
+) -> Result<Option<f64>> {
     let h = ((f64::from(PROBE_W) * f64::from(src_h) / f64::from(src_w.max(1)) / 2.0).round()
         as u32
         * 2)
@@ -135,11 +144,11 @@ fn sharpness_at(tools: &Tools, src: &Path, t_ms: u64, src_w: u32, src_h: u32) ->
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         });
     }
-    Ok(laplacian_variance(
-        &out.stdout,
-        PROBE_W as usize,
-        h as usize,
-    ))
+    let (w, h) = (PROBE_W as usize, h as usize);
+    if out.stdout.len() < w * h {
+        return Ok(None);
+    }
+    Ok(Some(laplacian_variance(&out.stdout, w, h)))
 }
 
 /// Picks frames and renders `spec.variant_count()` thumbnails. The first is
@@ -160,12 +169,15 @@ pub fn make_thumbnails(
 
     // Shortlist from telemetry, then rescore by measured sharpness.
     let shortlist: Vec<FrameCandidate> = match spec.at_ms {
-        Some(t) => vec![FrameCandidate {
-            t_ms: t.min(index.source.duration_ms.saturating_sub(1)),
-            score: 1.0,
-            face: face_at(index, t),
-            reasons: vec!["the requested frame".into()],
-        }],
+        Some(t) => {
+            let t = t.min(index.source.duration_ms.saturating_sub(1));
+            vec![FrameCandidate {
+                t_ms: t,
+                score: 1.0,
+                face: face_at(index, t),
+                reasons: vec!["the requested frame".into()],
+            }]
+        }
         None => {
             let mut c = rank_frames(index, spec.within_ms, (want * 3).max(6));
             if c.is_empty() {
@@ -181,10 +193,27 @@ pub fn make_thumbnails(
             c
         }
     };
-    let sharp: Vec<f64> = shortlist
+    let probed: Vec<Option<f64>> = shortlist
         .iter()
         .map(|c| sharpness_at(tools, &src, c.t_ms, src_w, src_h))
         .collect::<Result<_>>()?;
+    // A candidate with no frame would "render" to no file at all.
+    let (shortlist, sharp): (Vec<FrameCandidate>, Vec<f64>) = shortlist
+        .into_iter()
+        .zip(probed)
+        .filter_map(|(c, s)| s.map(|s| (c, s)))
+        .unzip();
+    if shortlist.is_empty() {
+        let at = match spec.at_ms {
+            Some(t) => format!("at {:.3} s", t as f64 / 1e3),
+            None => "at any shortlisted time".into(),
+        };
+        return Err(RenderError::InvalidTimeline(vec![format!(
+            "{} has no video frame {at}; its picture ends before the file does \
+             (a longer audio track), so pick an earlier time",
+            src.display()
+        )]));
+    }
     let max_sharp = sharp.iter().copied().fold(0.0_f64, f64::max).max(1e-9);
     let mut ranked: Vec<(FrameCandidate, f64, f64)> = shortlist
         .into_iter()
