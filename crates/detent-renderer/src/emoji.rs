@@ -117,7 +117,7 @@ pub fn write_png(file: &str, px: u32, out: &Path) -> Result<()> {
         &mut pix.as_mut(),
     );
     let png = pix.encode_png().map_err(|e| bad(e.to_string()))?;
-    std::fs::write(out, png).map_err(|e| bad(e.to_string()))
+    std::fs::write(out, png).map_err(|e| bad(format!("cannot write {}: {e}", out.display())))
 }
 
 #[cfg(test)]
@@ -144,5 +144,16 @@ mod tests {
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         assert_eq!((w, h), (96, 96));
         assert!(write_png("nope", 96, &p).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_names_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("missing").join("fire.png");
+        let e = write_png("1f525", 32, &p).unwrap_err().to_string();
+        assert!(
+            e.contains("1f525") && e.contains(&p.display().to_string()),
+            "{e}"
+        );
     }
 }
