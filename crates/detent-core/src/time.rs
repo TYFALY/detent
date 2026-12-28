@@ -94,7 +94,10 @@ pub fn us_to_ms(us: i64) -> u64 {
     if us <= 0 {
         0
     } else {
-        ((us + US_PER_MS / 2) / US_PER_MS) as u64
+        // Divide first: `us + 500` overflows near `i64::MAX` (which
+        // `ms_to_us` saturates to).
+        let ms = (us / US_PER_MS) as u64;
+        ms + u64::from(us % US_PER_MS >= US_PER_MS / 2)
     }
 }
 
@@ -115,7 +118,7 @@ impl UsRange {
 
     /// Length in microseconds (never negative).
     pub fn len_us(self) -> i64 {
-        (self.end_us - self.start_us).max(0)
+        self.end_us.saturating_sub(self.start_us).max(0)
     }
 
     /// True when the two half-open ranges share any instant.
@@ -162,6 +165,18 @@ mod tests {
         assert_eq!(ms_to_us(u64::MAX), i64::MAX);
         assert_eq!(ms_to_us(1 << 63), i64::MAX);
         assert_eq!(ms_to_us(i64::MAX as u64), i64::MAX);
+        // ...and convert back without overflowing.
+        assert_eq!(us_to_ms(i64::MAX), i64::MAX as u64 / 1_000 + 1);
+        assert_eq!(us_to_ms(ms_to_us(u64::MAX)), 9_223_372_036_854_776);
+        assert_eq!(us_to_ms(1_499), 1);
+        assert_eq!(us_to_ms(1_500), 2);
+    }
+
+    #[test]
+    fn range_length_saturates() {
+        assert_eq!(UsRange::new(10, 4).len_us(), 0);
+        assert_eq!(UsRange::new(-1, i64::MAX).len_us(), i64::MAX);
+        assert_eq!(UsRange::new(i64::MIN, i64::MAX).len_us(), i64::MAX);
     }
 
     #[test]
