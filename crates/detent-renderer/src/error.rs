@@ -66,6 +66,10 @@ pub enum RenderError {
         max: u64,
     },
 
+    /// A finished video could not be made 4K or smaller.
+    #[error("{0}")]
+    Finish(String),
+
     /// A video could not be upscaled.
     #[error("upscale: {0}")]
     Upscale(String),

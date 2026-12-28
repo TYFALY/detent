@@ -12,6 +12,8 @@
 //! * [`narrate`] renders voiceover-driven shorts cut on the words.
 //! * [`review`] checks a finished render for black stretches, silent gaps,
 //!   A/V drift, a wrong length and texts drawn over each other.
+//! * [`finish`] is the last step of a final render: 4K, then compression
+//!   without visible loss.
 //! * [`upscale`] enlarges a finished render 2-4x with Video2X, run as a
 //!   separate program.
 
@@ -27,6 +29,7 @@ pub mod encoder;
 pub mod error;
 pub mod exec;
 pub mod expr;
+pub mod finish;
 pub mod graph;
 pub mod narrate;
 pub mod review;

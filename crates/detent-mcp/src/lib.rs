@@ -42,10 +42,10 @@ use detent_indexer::{
     IndexOptions, IndexStats, NoTranscript, SaliencyTracker, StaticTranscript, SubjectDetector,
     Transcriber,
 };
+use detent_renderer::finish::{Finished, finish};
 use detent_renderer::upscale::{self, UpscaleModel, UpscaleOptions};
 use detent_renderer::{
-    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderMetrics, RenderMode, RenderOptions,
-    Renderer, Tools,
+    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderMode, RenderOptions, Renderer, Tools,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -122,8 +122,10 @@ Narrated Shorts (a voiceover over trailers or gameplay, no talking head): make_n
 Inspect each source with inspect_video first, plan one shot per line on the word it starts, mark the \
 2-6 words that should hit hard, colour names and numbers, take the bed from a trailer, and keep the \
 last line a complete sentence so the loop reads. Fix every FAIL in `report.findings`.
-Upscaling: once an edit is final and approved, upscale_video(path) makes a larger copy (1080x1920 to \
-2160x3840) with Video2X. It takes minutes per minute of video, so never run it on a draft.
+The final video is always 4K and compressed without visible loss: render_timeline, make_shorts and \
+make_narrated_short do both to what they finish (4K needs Video2X), which takes minutes. While the edit \
+may still change, use mode=preview or `finish: false`; once it is right, render once more with `finish` \
+left on and hand over that file. If the result's `finish.notes` is not empty, tell the user what it says.
 6. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
 fix every failed rule and relay the reminders to the user.
 Never invent pixel coordinates or FFmpeg filters; the schema does not accept them.";
@@ -399,6 +401,12 @@ pub struct NarrateParams {
     /// is empty.
     #[serde(default)]
     pub model_size: Option<models::ModelSize>,
+    /// Turn the finished video into 4K (when Video2X is installed) and compress
+    /// it without visible loss, in place; the render is kept as
+    /// `<name>-detent-render.mp4` (default true).
+    /// Takes minutes: pass false while you are still changing the edit.
+    #[serde(default = "yes")]
+    pub finish: bool,
 }
 
 /// What `make_narrated_short` returns.
@@ -418,6 +426,9 @@ pub struct NarrateResult {
     pub review: serde_json::Value,
     /// Timestamped contact sheet of the render.
     pub contact_sheet_path: Option<String>,
+    /// The 4K and compression step: what it did, and why a part was left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finished>,
 }
 
 /// Blocking implementation of `make_narrated_short`, shared with the CLI.
@@ -487,6 +498,14 @@ pub fn make_narrated_short_blocking(
     )
     .ok()
     .map(|s| s.path);
+    // With `audio_only` the picture was not rendered again: it is already done.
+    let finish = if p.finish && !p.audio_only {
+        let info = FfmpegInfo::probe(render_tools.clone())?;
+        let video = Path::new(&report.output);
+        Some(finish(&info, video, &mut |_, _| {}))
+    } else {
+        None
+    };
     Ok(NarrateResult {
         words: used
             .iter()
@@ -497,6 +516,7 @@ pub fn make_narrated_short_blocking(
         report,
         review,
         contact_sheet_path: sheet,
+        finish,
     })
 }
 
@@ -565,6 +585,12 @@ pub struct ShortsParams {
     /// grade, audio).
     #[serde(default)]
     pub brand: Option<String>,
+    /// Turn the finished video into 4K (when Video2X is installed) and compress
+    /// it without visible loss, in place; the render is kept as
+    /// `<name>-detent-render.mp4` (default true, except for `draft`).
+    /// Takes minutes: pass false while you are still changing the edit.
+    #[serde(default = "yes")]
+    pub finish: bool,
 }
 
 /// `brand_kit` parameters.
@@ -605,6 +631,9 @@ pub struct ShortResult {
     pub edl: Option<SemanticEdl>,
     /// Solver warnings (requests that could not be honoured exactly).
     pub warnings: Vec<String>,
+    /// The 4K and compression step: what it did, and why a part was left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finished>,
     /// What went wrong, when this short could not be made.
     pub error: Option<String>,
 }
@@ -687,6 +716,7 @@ pub fn make_shorts_blocking(
             framing: None,
             edl: None,
             warnings: Vec::new(),
+            finish: None,
             error: None,
         };
         let res = (|| -> anyhow::Result<()> {
@@ -760,6 +790,10 @@ pub fn make_shorts_blocking(
                     &out_dir.join(format!("short-{n}.jpg")),
                 )?;
                 r.thumbnail_path = t.thumbnails.first().map(|t| t.path.clone());
+            }
+            if p.finish && p.quality != Quality::Draft {
+                let info = FfmpegInfo::probe(render_tools.clone())?;
+                r.finish = Some(finish(&info, &video, &mut |_, _| {}));
             }
             Ok(())
         })();
@@ -909,6 +943,12 @@ pub struct RenderParams {
     #[serde(default)]
     #[schemars(range(min = 0.5, max = 4000.0))]
     pub max_size_mb: Option<f64>,
+    /// Turn the finished video into 4K (when Video2X is installed) and compress
+    /// it without visible loss, in place; the render is kept as
+    /// `<name>-detent-render.mp4` (default true, except for previews, `draft` and `max_size_mb`).
+    /// Takes minutes: pass false while you are still changing the edit.
+    #[serde(default = "yes")]
+    pub finish: bool,
 }
 
 /// Bytes for a `max_size_mb` value.
@@ -1363,7 +1403,8 @@ reframing or captions are needed. Returns throughput metrics."
             Ok(r) => r,
             Err(e) => return tool_error(format!("renderer unavailable: {e}")),
         };
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<RenderMetrics> {
+        let tools = self.state.render_tools.clone();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
             let text = std::fs::read_to_string(&p.resolved_timeline_path)?;
             let t = ResolvedTimeline::from_json(&text)?;
             let opts = RenderOptions {
@@ -1373,7 +1414,18 @@ reframing or captions are needed. Returns throughput metrics."
                 batch_segments: None,
                 max_bytes: p.max_size_mb.map(mb_to_bytes),
             };
-            Ok(renderer.render(&t, Path::new(&p.output_path), &opts, &mut |_| {})?)
+            let out = Path::new(&p.output_path);
+            let mut v = serde_json::to_value(renderer.render(&t, out, &opts, &mut |_| {})?)?;
+            // Previews and drafts are not final, and 4K would break a size limit.
+            let is_final = p.mode == RenderMode::Full
+                && p.quality != Quality::Draft
+                && p.max_size_mb.is_none();
+            if p.finish && is_final {
+                let info = FfmpegInfo::probe(tools)?;
+                let f = finish(&info, out, &mut |_, _| {});
+                v["finish"] = serde_json::to_value(f)?;
+            }
+            Ok(v)
         })
         .await;
         match res {

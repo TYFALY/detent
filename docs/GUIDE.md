@@ -38,7 +38,7 @@ Every feature, and the commands that drive it. `detent schema edl` prints the fu
 | Thumbnails that get clicked | `detent thumbnail` / `make_thumbnail` ranks frames by face size, vocal reaction and exposure, skips shot changes and frozen frames, keeps the sharpest (Laplacian variance), zooms toward the face, puts 2-5 huge words on the empty side with an accent-coloured keyword, and makes up to 4 variants for YouTube's A/B test. 16:9, 9:16 covers or 1:1 |
 | The assistant checks its own work | `inspect_video` returns a timestamped contact sheet of the rendered file, so the model looks at framing, captions and text before calling the edit done |
 | Automatic QA of a render | `detent review` / `review_render` decodes the finished file and reports black stretches, silent gaps, audio longer or shorter than the video, a missing audio track and, given the timeline, a wrong length and on-screen texts drawn over the captions or the headline |
-| 4K from a finished render | `detent upscale` / `upscale_video` enlarges the final file 2-4x with [Video2X](https://github.com/k4yt3x/video2x) (Real-ESRGAN or Anime4K), keeps every frame and the original audio, and checks the result. `detent render --upscale` and `detent narrate --upscale` run it as the last step |
+| 4K final video | Every final render is upscaled to 4K with [Video2X](https://github.com/k4yt3x/video2x) (Real-ESRGAN or Anime4K), then compressed without visible loss. Every frame and the original audio are kept, and the result is checked. `detent upscale` / `upscale_video` does the same for any other video |
 | Campaign rules | `detent check rules.json` tests the edit, the file and the caption against a paid campaign's rules (approved caption lines word for word, allowed hashtags and mentions, banned words on screen, no music, official footage only, 9:16, size) and prints the steps only a person can do |
 
 ## Find the best moments of a long file
@@ -185,13 +185,24 @@ detent review short.mp4 --timeline timeline.json
 
 It decodes the file once and reports, with times: black picture for 0.5 s or more, no sound above -50 dB for 1.5 s or more, an audio track longer or shorter than the video by more than half a frame (and at least 25 ms, one AAC packet), and a file with no audio. With `--timeline` it also checks that the video is as long as the timeline (within a frame) and that no `texts` entry shares a band of the frame (upper, center, lower) with the captions, the headline (upper) or another text for more than 100 ms, since those are drawn on top of each other. `--json` prints the report; like `detent check`, it exits with status 2 when it finds a problem.
 
-## Upscale the final video
+## The final video is 4K and compressed
+
+`detent render`, `detent shorts` and `detent narrate` finish the video in two steps:
+
+1. **4K**, when [Video2X](INSTALL.md#upscaling-optional) is installed.
+2. **Compression without visible loss.** x264 writes the file at a slow, high-quality setting, and detent compares the result with the picture it was made from (VMAF, where 100 is identical). Below 97 it encodes again with more bits. This is not mathematically lossless, which would make the file larger, not smaller. The audio is copied as it is.
+
+The finished file gets the name you asked for, and the render stays beside it as `<name>-detent-render.mp4`. The MCP tools `render_timeline`, `make_shorts` and `make_narrated_short` do the same.
+
+This takes minutes, so previews, `--quality draft` and `--max-size-mb` renders are left as they are. Use `--no-finish` (`"finish": false` over MCP) while you are still changing an edit, or set `DETENT_FINISH=0` to turn it off everywhere. If a step cannot run, you keep the normal render and detent says why.
+
+### Upscale any other video
 
 ```bash
 detent upscale short.mp4
 ```
 
-This writes `short-2x.mp4` beside the original, so 1080x1920 becomes 2160x3840. `--scale 3` or `4` goes further, up to 8192 pixels on the long side. To run it straight after a render, add `--upscale` to `detent render` or `detent narrate`. It needs [Video2X](INSTALL.md#upscaling-optional), which is a separate program.
+This writes `short-2x.mp4` beside the original, so 1080x1920 becomes 2160x3840. `--scale 3` or `4` goes further, up to 8192 pixels on the long side. It needs [Video2X](INSTALL.md#upscaling-optional), which is a separate program.
 
 | `--model` | For | 1080x1920 to 2160x3840 on an RTX 5060 Ti |
 |---|---|---|

@@ -27,6 +27,7 @@ impl Client {
         let mut child = cmd
             // Never fetch a speech model from a test.
             .env("DETENT_AUTO_MODEL", "0")
+            .env("DETENT_FINISH", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

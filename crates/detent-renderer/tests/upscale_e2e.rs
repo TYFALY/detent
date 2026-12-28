@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use detent_renderer::finish::finish;
 use detent_renderer::upscale::{UpscaleOptions, find_video2x, upscale, video2x_version};
-use detent_renderer::{EncoderChoice, FfmpegInfo, Quality, Tools};
+use detent_renderer::{Encoder, EncoderChoice, FfmpegInfo, Quality, Tools};
 
 /// 2 s at 30 fps with a tone and colour tags. Six stripes spell each frame's
 /// number in binary, so a lost, repeated or moved frame shows.
@@ -112,6 +113,77 @@ fn keeps_every_frame_the_colours_and_the_audio() {
     );
     assert_eq!(audio_md5(&tools, &out), audio_md5(&tools, &src));
     // Nothing is left behind.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn finish_puts_the_large_file_in_place_and_keeps_the_small_one() {
+    let tools = Tools::default();
+    let Ok(info) = FfmpegInfo::probe(tools.clone()) else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture(dir.path(), &tools);
+    let before = std::fs::read(&src).unwrap();
+    let f = finish(&info, &src, &mut |_, _| {});
+    if find_video2x().and_then(|p| video2x_version(&p)).is_none() {
+        // Without Video2X the size stays and the reason is given.
+        assert!(f.upscaled.is_none(), "{f:?}");
+        assert!(f.notes[0].contains("not upscaled to 4K"), "{f:?}");
+        assert_eq!(stream(&tools, &src, "v:0", "width,height"), "180,320");
+        return;
+    }
+    assert!(f.notes.is_empty(), "{f:?}");
+    // 180x320 is far below 4K, so it gets the largest scale.
+    let r = f.upscaled.unwrap();
+    assert_eq!((r.to, r.encoder), ([720, 1280], Encoder::Libx264));
+    assert!(r.quality_score.is_none_or(|s| s > 97.0), "{r:?}");
+    assert_eq!(stream(&tools, &src, "v:0", "width,height"), "720,1280");
+    let small = dir.path().join("a clip-detent-render.mp4");
+    assert_eq!(f.original_path.as_deref(), small.to_str());
+    assert_eq!(std::fs::read(&small).unwrap(), before);
+    assert_eq!(audio_md5(&tools, &src), audio_md5(&tools, &small));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn finish_compresses_a_4k_render_once() {
+    let tools = Tools::default();
+    let Ok(info) = FfmpegInfo::probe(tools.clone()) else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("big.mp4");
+    let ok = Command::new(&tools.ffmpeg)
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=2160x3840:r=10:d=1.5")
+        .args(["-f", "lavfi", "-i", "sine=f=330:r=48000:d=1.5"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "6"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&video)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let audio = audio_md5(&tools, &video);
+    let f = finish(&info, &video, &mut |_, _| {});
+    let c = f.compressed.as_ref().unwrap_or_else(|| panic!("{f:?}"));
+    assert!(c.to_bytes < c.from_bytes * 9 / 10, "{c:?}");
+    assert_eq!(c.to_bytes, std::fs::metadata(&video).unwrap().len());
+    assert!(c.quality_score.is_none_or(|s| s >= 97.0), "{c:?}");
+    assert_eq!(audio_md5(&tools, &video), audio);
+    assert_eq!(
+        stream(&tools, &video, "v:0", "width,height,nb_frames"),
+        "2160,3840,15"
+    );
+    // A second run finds nothing to gain and changes nothing.
+    let bytes = std::fs::read(&video).unwrap();
+    let again = finish(&info, &video, &mut |_, _| {});
+    assert!(again.compressed.is_none(), "{again:?}");
+    assert!(again.notes[1].contains("compact"), "{again:?}");
+    assert_eq!(std::fs::read(&video).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 

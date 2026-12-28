@@ -11,10 +11,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use detent_core::solver::Level;
 use detent_core::{EdlSolver, MediaIndex, ResolvedTimeline, SemanticEdl};
 use detent_indexer::ffmpeg::FfmpegTools;
+use detent_renderer::finish::{Finished, finish};
 use detent_renderer::upscale::{self, UpscaleModel, UpscaleOptions};
 use detent_renderer::{
-    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderError, RenderMode, RenderOptions, Renderer,
-    Tools,
+    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderMode, RenderOptions, Renderer, Tools,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -109,12 +109,11 @@ enum Cmd {
         /// 9.5 for Instagram's web upload limit.
         #[arg(long)]
         max_size_mb: Option<f64>,
-        /// Then upscale the finished file with Video2X into `<name>-2x.mp4`
-        /// (or 3 or 4 times: `--upscale 3`).
-        #[arg(long, value_name = "SCALE", num_args = 0..=1, default_missing_value = "2",
-              value_parser = clap::value_parser!(u32).range(2..=4),
-              conflicts_with_all = ["preview", "max_size_mb"])]
-        upscale: Option<u32>,
+        /// Stop after the render. Otherwise the finished video becomes 4K (when
+        /// Video2X is installed) and is compressed without visible loss, and
+        /// the render is kept as `<name>-detent-render.mp4`.
+        #[arg(long)]
+        no_finish: bool,
     },
     /// Rank the best short-form moments of an indexed file.
     Moments {
@@ -193,11 +192,11 @@ enum Cmd {
         /// Rebuild only the sound and remux it onto the existing output.
         #[arg(long)]
         audio_only: bool,
-        /// Then upscale the finished short with Video2X into `<name>-2x.mp4`
-        /// (or 3 or 4 times: `--upscale 3`).
-        #[arg(long, value_name = "SCALE", num_args = 0..=1, default_missing_value = "2",
-              value_parser = clap::value_parser!(u32).range(2..=4))]
-        upscale: Option<u32>,
+        /// Stop after the render. Otherwise the finished video becomes 4K (when
+        /// Video2X is installed) and is compressed without visible loss, and
+        /// the render is kept as `<name>-detent-render.mp4`.
+        #[arg(long)]
+        no_finish: bool,
     },
     /// Make several finished shorts in one go: house style, framing chosen
     /// from the footage, a cover thumbnail and a contact sheet each.
@@ -227,6 +226,11 @@ enum Cmd {
         /// style.
         #[arg(long)]
         brand: Option<String>,
+        /// Stop after the render. Otherwise the finished video becomes 4K (when
+        /// Video2X is installed) and is compressed without visible loss, and
+        /// the render is kept as `<name>-detent-render.mp4`.
+        #[arg(long)]
+        no_finish: bool,
     },
     /// Save, show or list brand kits (`detent schema brand` for the format).
     Brand {
@@ -470,22 +474,15 @@ fn main() -> Result<()> {
             preview,
             max_size_mb,
             out_dir,
-            upscale,
+            no_finish,
         } => {
             let jobs = render_jobs(&timeline, out, out_dir.as_deref())?;
-            if upscale.is_some() {
-                need_video2x()?;
-            }
-            render_all(&jobs, quality, encoder, preview, max_size_mb)?;
-            for (_, out) in jobs.iter().filter(|_| upscale.is_some()) {
-                let opts = UpscaleOptions {
-                    scale: upscale.unwrap_or(2),
-                    encoder: encoder_choice(encoder),
-                    ..Default::default()
-                };
-                upscale_video(out, None, &opts, false)?;
-            }
-            Ok(())
+            // Previews and drafts are not final, and a size limit already fixes the file.
+            let finished = !(no_finish
+                || preview
+                || max_size_mb.is_some()
+                || matches!(quality, QualityArg::Draft));
+            render_all(&jobs, quality, encoder, preview, max_size_mb, finished)
         }
         Cmd::Moments {
             index,
@@ -553,6 +550,7 @@ fn main() -> Result<()> {
                 quality: quality_of(quality),
                 encoder: encoder_choice(encoder),
                 gpu,
+                max_side: None,
             };
             upscale_video(&video, out, &opts, json)
         }
@@ -601,11 +599,8 @@ fn main() -> Result<()> {
             plan,
             out,
             audio_only,
-            upscale,
+            no_finish,
         } => {
-            if upscale.is_some() {
-                need_video2x()?;
-            }
             let text = std::fs::read_to_string(&plan)
                 .with_context(|| format!("reading {}", plan.display()))?;
             let parsed: detent_core::narrate::NarratePlan = serde_json::from_str(&text)
@@ -623,7 +618,11 @@ fn main() -> Result<()> {
                 output_path: out.display().to_string(),
                 audio_only,
                 model_size: None,
+                finish: !no_finish,
             };
+            if !no_finish && !audio_only {
+                say_finishing();
+            }
             let r = detent_mcp::make_narrated_short_blocking(
                 &FfmpegTools::from_env(),
                 &Tools::default(),
@@ -648,14 +647,10 @@ fn main() -> Result<()> {
             for n in &rep.notes {
                 eprintln!("  note: {n}");
             }
-            println!("{}", serde_json::to_string_pretty(&r)?);
-            if let Some(scale) = upscale {
-                let opts = UpscaleOptions {
-                    scale,
-                    ..Default::default()
-                };
-                upscale_video(Path::new(&r.report.output), None, &opts, false)?;
+            if let Some(f) = &r.finish {
+                print_finished(f);
             }
+            println!("{}", serde_json::to_string_pretty(&r)?);
             Ok(())
         }
         Cmd::Shorts {
@@ -667,6 +662,7 @@ fn main() -> Result<()> {
             plan,
             quality,
             brand,
+            no_finish,
         } => {
             let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
             let plan: ShortsPlan = match plan {
@@ -684,7 +680,11 @@ fn main() -> Result<()> {
                 output_dir: out.map(|o| o.display().to_string()),
                 quality: quality_of(quality),
                 brand,
+                finish: !no_finish,
             };
+            if !no_finish && !matches!(quality, QualityArg::Draft) {
+                say_finishing();
+            }
             let tools = Tools::default();
             let renderer = Renderer::new(tools.clone())?;
             let report = detent_mcp::make_shorts_blocking(
@@ -710,6 +710,10 @@ fn main() -> Result<()> {
             for s in &report.shorts {
                 for w in &s.warnings {
                     eprintln!("  short {} [warn] {w}", s.number);
+                }
+                if let Some(f) = &s.finish {
+                    eprint!("  short {}", s.number);
+                    print_finished(f);
                 }
             }
             if report.shorts.iter().any(|s| s.error.is_some()) {
@@ -1111,6 +1115,7 @@ fn render_all(
     encoder: EncoderArg,
     preview: bool,
     max_size_mb: Option<f64>,
+    finished: bool,
 ) -> Result<()> {
     if let Some((_, out)) = jobs.first()
         && let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty())
@@ -1118,7 +1123,8 @@ fn render_all(
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     if let [(timeline, out)] = jobs {
-        return render(timeline, out, quality, encoder, preview, max_size_mb);
+        render(timeline, out, quality, encoder, preview, max_size_mb)?;
+        return if finished { finish_video(out) } else { Ok(()) };
     }
     let mut failed = Vec::new();
     for (k, (timeline, out)) in jobs.iter().enumerate() {
@@ -1129,7 +1135,11 @@ fn render_all(
             timeline.display(),
             out.display()
         );
-        if let Err(e) = render(timeline, out, quality, encoder, preview, max_size_mb) {
+        let mut done = render(timeline, out, quality, encoder, preview, max_size_mb);
+        if done.is_ok() && finished {
+            done = finish_video(out);
+        }
+        if let Err(e) = done {
             eprintln!("  ✗ {e:#}");
             failed.push(timeline.display().to_string());
         }
@@ -1207,15 +1217,56 @@ fn encoder_choice(e: EncoderArg) -> EncoderChoice {
     }
 }
 
-/// Fails before a long render rather than after it.
-fn need_video2x() -> Result<()> {
-    if upscale::find_video2x()
-        .and_then(|p| upscale::video2x_version(&p))
-        .is_none()
-    {
-        return Err(RenderError::Video2xNotFound.into());
+/// 4K, then compression without visible loss, in place.
+fn finish_video(video: &Path) -> Result<()> {
+    let info = FfmpegInfo::probe(Tools::default())?;
+    let mut stderr = std::io::stderr();
+    let mut shown = false;
+    let f = finish(&info, video, &mut |stage, f| {
+        shown = true;
+        let _ = write!(stderr, "\r  {:<9} {:>5.1}%", stage.as_str(), f * 100.0);
+        let _ = stderr.flush();
+    });
+    if shown {
+        eprintln!();
     }
+    print_finished(&f);
     Ok(())
+}
+
+/// Says why the end is slow when there is no progress line to show.
+fn say_finishing() {
+    eprintln!(
+        "the finished video is then made 4K and compressed, which takes minutes (--no-finish skips it)"
+    );
+}
+
+fn print_finished(f: &Finished) {
+    let score = |s: Option<f64>| s.map_or(String::new(), |s| format!(", quality {s:.1}/100"));
+    if let Some(r) = &f.upscaled {
+        eprintln!(
+            "  final: {}x{}, {:.1} MB{} ({:.0} s)",
+            r.to[0],
+            r.to[1],
+            r.output_bytes as f64 / 1e6,
+            score(r.quality_score),
+            r.wall_ms as f64 / 1e3
+        );
+    }
+    if let Some(c) = &f.compressed {
+        eprintln!(
+            "  final: {:.1} MB instead of {:.1} MB{}",
+            c.to_bytes as f64 / 1e6,
+            c.from_bytes as f64 / 1e6,
+            score(c.quality_score)
+        );
+    }
+    if let Some(o) = &f.original_path {
+        eprintln!("  the render is kept as {o}");
+    }
+    for n in &f.notes {
+        eprintln!("  {n}");
+    }
 }
 
 fn upscale_video(
@@ -1238,7 +1289,7 @@ fn upscale_video(
         return Ok(());
     }
     eprintln!(
-        "{}x{} → {}x{} | {} frames | {} ({:.1} MB) in {:.0} s ({:.1} fps upscaling)",
+        "{}x{} → {}x{} | {} frames | {} ({:.1} MB{}) in {:.0} s ({:.1} fps upscaling)",
         r.from[0],
         r.from[1],
         r.to[0],
@@ -1246,6 +1297,8 @@ fn upscale_video(
         r.frames,
         r.output_path,
         r.output_bytes as f64 / 1e6,
+        r.quality_score
+            .map_or(String::new(), |s| format!(", quality {s:.1}/100")),
         r.wall_ms as f64 / 1e3,
         r.upscale_fps
     );

@@ -24,11 +24,15 @@ use serde::{Deserialize, Serialize};
 use crate::encoder::{Encoder, EncoderChoice, FfmpegInfo, Quality, Tools};
 use crate::error::{RenderError, Result, io_err};
 use crate::exec::{absolute, run_with_progress};
+use crate::finish::encode_checked;
 
 /// Copies of the last frame added before Video2X and removed after it.
 const PAD_FRAMES: u64 = 8;
 /// Longest output side detent will ask for.
 const MAX_SIDE: u32 = 8192;
+/// Sides of a 4K picture.
+pub(crate) const SIDE_4K: u32 = 3840;
+const SHORT_SIDE_4K: u32 = 2160;
 /// Longest side hardware H.264 encoders take.
 const MAX_HARDWARE_SIDE: u32 = 4096;
 /// Audio codecs an MP4 or MOV holds without re-encoding.
@@ -98,10 +102,13 @@ pub struct UpscaleOptions {
     pub model: UpscaleModel,
     /// Quality of the final encode.
     pub quality: Quality,
-    /// Encoder of the final encode.
+    /// Encoder of the final encode. `Auto` is x264, whose files are less than
+    /// half the size of a hardware encoder's at the same quality.
     pub encoder: EncoderChoice,
     /// Vulkan device number (`video2x -l`); the first one when `None`.
     pub gpu: Option<u32>,
+    /// Longest side of the result; a larger one is reduced to it.
+    pub max_side: Option<u32>,
 }
 
 impl Default for UpscaleOptions {
@@ -112,6 +119,7 @@ impl Default for UpscaleOptions {
             quality: Quality::High,
             encoder: EncoderChoice::Auto,
             gpu: None,
+            max_side: None,
         }
     }
 }
@@ -125,6 +133,8 @@ pub enum UpscaleStage {
     Upscaling,
     /// Writing the final file.
     Encoding,
+    /// Comparing it with the picture it was made from.
+    Checking,
 }
 
 impl UpscaleStage {
@@ -134,6 +144,7 @@ impl UpscaleStage {
             Self::Preparing => "preparing",
             Self::Upscaling => "upscaling",
             Self::Encoding => "encoding",
+            Self::Checking => "checking",
         }
     }
 }
@@ -153,6 +164,9 @@ pub struct UpscaleReport {
     pub model: UpscaleModel,
     /// Encoder of the final file.
     pub encoder: Encoder,
+    /// VMAF of the final file against the uncompressed upscale (100 = the
+    /// same); `None` with a hardware encoder or an FFmpeg without libvmaf.
+    pub quality_score: Option<f64>,
     /// Frames, the same as in the original.
     pub frames: u64,
     /// Whether the file has audio.
@@ -171,6 +185,32 @@ pub fn default_output(input: &Path, scale: u32) -> PathBuf {
         .file_stem()
         .map_or_else(|| "video".into(), |s| s.to_string_lossy().into_owned());
     input.with_file_name(format!("{stem}-{scale}x.mp4"))
+}
+
+/// Smallest scale that makes a picture 4K (2160 on the short side or 3840 on
+/// the long one), or `None` when it already is.
+pub(crate) fn scale_to_4k(w: u32, h: u32) -> Option<u32> {
+    let (short, long) = (w.min(h).max(1), w.max(h).max(1));
+    if short >= SHORT_SIDE_4K || long >= SIDE_4K {
+        return None;
+    }
+    let need = SHORT_SIDE_4K.div_ceil(short).min(SIDE_4K.div_ceil(long));
+    Some(need.clamp(2, 4))
+}
+
+/// `w`x`h` reduced to `max` on the long side, with even sides.
+fn fit(w: u32, h: u32, max: Option<u32>) -> (u32, u32) {
+    let long = w.max(h);
+    match max.filter(|m| long > *m) {
+        None => (w, h),
+        Some(m) => {
+            let side = |x: u32| {
+                let s = f64::from(x) * f64::from(m) / f64::from(long);
+                ((s / 2.0).round() as u32).max(1) * 2
+            };
+            (side(w), side(h))
+        }
+    }
 }
 
 /// The Video2X program: `DETENT_VIDEO2X`, then `PATH`, then the folders its
@@ -284,7 +324,11 @@ pub fn upscale(
     if frames == 0 {
         return Err(err(format!("{} has no frames", input.display())));
     }
-    let (w, h) = (ready.width * opts.scale, ready.height * opts.scale);
+    let (w, h) = fit(
+        ready.width * opts.scale,
+        ready.height * opts.scale,
+        opts.max_side,
+    );
     if w.max(h) > MAX_SIDE {
         return Err(err(format!(
             "{}x{} at {}x is {w}x{h}, over the {MAX_SIDE}-pixel limit",
@@ -319,13 +363,14 @@ pub fn upscale(
         )));
     }
 
-    let choice = match opts.encoder {
-        EncoderChoice::Auto if w.max(h) > MAX_HARDWARE_SIDE => {
-            EncoderChoice::Force(Encoder::Libx264)
-        }
-        c => c,
-    };
-    let encoder = info.select(choice)?;
+    let x264 = EncoderChoice::Force(Encoder::Libx264);
+    let encoder = match opts.encoder {
+        EncoderChoice::Auto => match info.select(x264) {
+            Err(_) if w.max(h) <= MAX_HARDWARE_SIDE => info.select(EncoderChoice::Auto),
+            x264 => x264,
+        },
+        c => info.select(c),
+    }?;
     let copy_audio = source
         .audio
         .iter()
@@ -336,28 +381,46 @@ pub fn upscale(
             source.audio.join(" and ")
         ));
     }
-    let mut cmd = ffmpeg(&info.tools);
-    cmd.args(encoder.global_args())
-        .arg("-i")
-        .arg(&enlarged)
-        .arg("-i")
-        .arg(&input)
-        .args(["-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1", "-vf"])
-        .arg(finish_filter(&ready, frames, w, h, encoder))
-        .arg("-r")
-        .arg(format!("{}/{}", ready.rate.0, ready.rate.1))
-        .args(encoder.codec_args(opts.quality))
-        .args(color_args(&ready));
-    if copy_audio {
-        cmd.args(["-c:a", "copy"]);
+    let line_up = finish_filter(&ready, frames, w, h, encoder);
+    let command = |codec: &[String]| {
+        let mut cmd = ffmpeg(&info.tools);
+        cmd.args(encoder.global_args())
+            .arg("-i")
+            .arg(&enlarged)
+            .arg("-i")
+            .arg(&input)
+            .args(["-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1", "-vf"])
+            .arg(&line_up)
+            .arg("-r")
+            .arg(format!("{}/{}", ready.rate.0, ready.rate.1))
+            .args(codec)
+            .args(color_args(&ready));
+        if copy_audio {
+            cmd.args(["-c:a", "copy"]);
+        } else {
+            cmd.args(["-c:a", "aac", "-b:a", "320k"]);
+        }
+        cmd.args(["-movflags", "+faststart"]);
+        cmd
+    };
+    let quality_score = if encoder == Encoder::Libx264 {
+        encode_checked(
+            &info.tools,
+            opts.quality,
+            &command,
+            &finished,
+            (&enlarged, &line_up),
+            &ready,
+            on_progress,
+        )?
     } else {
-        cmd.args(["-c:a", "aac", "-b:a", "320k"]);
-    }
-    cmd.args(["-movflags", "+faststart"]);
-    let us = (frames as f64 / ready.fps() * 1e6) as i64;
-    run_with_progress(cmd, &finished, us, &mut |p| {
-        on_progress(UpscaleStage::Encoding, p.fraction);
-    })?;
+        let us = (frames as f64 / ready.fps() * 1e6) as i64;
+        let cmd = command(&encoder.codec_args(opts.quality));
+        run_with_progress(cmd, &finished, us, &mut |p| {
+            on_progress(UpscaleStage::Encoding, p.fraction);
+        })?;
+        None
+    };
 
     let done = probe(&info.tools, &finished)?;
     if done.frames != frames {
@@ -383,6 +446,7 @@ pub fn upscale(
         to: [w, h],
         model: opts.model,
         encoder,
+        quality_score,
         frames,
         has_audio: !done.audio.is_empty(),
         wall_ms: started.elapsed().as_millis() as u64,
@@ -395,7 +459,7 @@ fn err(m: impl Into<String>) -> RenderError {
     RenderError::Upscale(m.into())
 }
 
-fn ffmpeg(tools: &Tools) -> Command {
+pub(crate) fn ffmpeg(tools: &Tools) -> Command {
     let mut c = Command::new(&tools.ffmpeg);
     c.args(["-nostdin", "-hide_banner", "-v", "error", "-y"]);
     c
@@ -428,7 +492,7 @@ fn finish_filter(p: &Probe, frames: u64, w: u32, h: u32, encoder: Encoder) -> St
 }
 
 /// The original's colour tags, which Video2X does not keep complete.
-fn color_args(p: &Probe) -> Vec<String> {
+pub(crate) fn color_args(p: &Probe) -> Vec<String> {
     [
         ("-colorspace", &p.matrix),
         ("-color_primaries", &p.primaries),
@@ -519,21 +583,21 @@ fn parse_progress(line: &str) -> Option<f64> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Probe {
-    width: u32,
-    height: u32,
-    frames: u64,
+pub(crate) struct Probe {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frames: u64,
     rate: (u32, u32),
     variable_rate: bool,
-    duration_s: f64,
+    pub(crate) duration_s: f64,
     full_range: bool,
-    hdr: bool,
+    pub(crate) hdr: bool,
     sar: Option<String>,
     matrix: Option<String>,
     primaries: Option<String>,
     transfer: Option<String>,
     range: Option<String>,
-    audio: Vec<String>,
+    pub(crate) audio: Vec<String>,
 }
 
 impl Probe {
@@ -542,7 +606,7 @@ impl Probe {
     }
 }
 
-fn probe(tools: &Tools, path: &Path) -> Result<Probe> {
+pub(crate) fn probe(tools: &Tools, path: &Path) -> Result<Probe> {
     let out = Command::new(&tools.ffprobe)
         .args(["-v", "error", "-count_packets", "-of", "json"])
         .args(["-show_streams", "-show_format"])
@@ -648,6 +712,18 @@ mod tests {
     fn the_output_is_named_after_the_input() {
         let out = default_output(&Path::new("shorts").join("my clip.v2.mov"), 2);
         assert_eq!(out, Path::new("shorts").join("my clip.v2-2x.mp4"));
+    }
+
+    #[test]
+    fn final_renders_become_4k_and_no_larger() {
+        let to = |w: u32, h: u32| scale_to_4k(w, h).map(|s| (s, fit(w * s, h * s, Some(SIDE_4K))));
+        assert_eq!(to(1080, 1920), Some((2, (2160, 3840))));
+        assert_eq!(to(720, 1280), Some((3, (2160, 3840))));
+        assert_eq!(to(1080, 1080), Some((2, (2160, 2160))));
+        assert_eq!(to(1440, 2560), Some((2, (2160, 3840))));
+        assert_eq!(to(360, 640), Some((4, (1440, 2560))));
+        assert_eq!(to(2160, 3840), None);
+        assert_eq!(to(4096, 1716), None);
     }
 
     #[test]

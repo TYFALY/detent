@@ -24,7 +24,7 @@ It also works from a voiceover. You list which clip starts on which word, and it
 | Captions | Five styles, colored keywords, animated emoji, your own font, or lines you translated |
 | Sound | Cleans noise and room echo, levels the voice to -14 LUFS, and ducks music under it |
 | Output | Makes covers and thumbnails, applies your brand kit, fits an upload size, and makes several shorts in one run |
-| Upscaling | Turns a finished 1080p video into 4K with [Video2X](https://github.com/k4yt3x/video2x), installed separately |
+| 4K, compressed output | Final videos are turned into 4K with [Video2X](https://github.com/k4yt3x/video2x) (installed separately), then compressed without visible loss |
 | Checking | Looks for black frames, silent gaps, audio drift and covered captions before you post |
 
 ![The five caption styles: BoldPop, Karaoke, WordBounce, WordPunch and Minimal](docs/assets/captions.webp)
