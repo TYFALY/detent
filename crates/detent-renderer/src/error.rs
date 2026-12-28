@@ -66,6 +66,16 @@ pub enum RenderError {
         max: u64,
     },
 
+    /// A video could not be upscaled.
+    #[error("upscale: {0}")]
+    Upscale(String),
+
+    /// Video2X, which upscaling runs, is missing.
+    #[error(
+        "Video2X was not found. Upscaling runs this separate free program (Windows and Linux, needs a Vulkan GPU): install it from https://github.com/k4yt3x/video2x/releases, or set DETENT_VIDEO2X to it"
+    )]
+    Video2xNotFound,
+
     /// A narrated short could not be made.
     #[error("narrate: {0}")]
     Narrate(String),

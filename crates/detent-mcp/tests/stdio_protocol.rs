@@ -114,8 +114,8 @@ fn lists_tools_with_strict_schemas() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names.len(),
-        13,
-        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, review_render, make_shorts, make_narrated_short, fetch_broll, brand_kit: {names:?}"
+        14,
+        "index_media, find_moments, inspect_keyframes, solve_and_validate_edl, render_timeline, check_campaign, make_thumbnail, inspect_video, review_render, make_shorts, make_narrated_short, fetch_broll, brand_kit, upscale_video: {names:?}"
     );
     let narrate = tools
         .iter()

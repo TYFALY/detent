@@ -12,6 +12,8 @@
 //! * [`narrate`] renders voiceover-driven shorts cut on the words.
 //! * [`review`] checks a finished render for black stretches, silent gaps,
 //!   A/V drift, a wrong length and texts drawn over each other.
+//! * [`upscale`] enlarges a finished render 2-4x with Video2X, run as a
+//!   separate program.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -29,6 +31,7 @@ pub mod graph;
 pub mod narrate;
 pub mod review;
 pub mod thumbnail;
+pub mod upscale;
 
 pub use encoder::{Encoder, EncoderChoice, FfmpegInfo, Quality, Tools};
 pub use error::{RenderError, Result};

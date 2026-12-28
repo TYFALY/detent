@@ -21,6 +21,7 @@
 //! * `brand_kit` — save, read and list brand kits applied with `brand`.
 //! * `make_narrated_short` — a voiceover over B-roll, cut on the words, with
 //!   varied effects, shakes, captions, a measured music bed and a loop.
+//! * `upscale_video` — enlarge a finished video 2-4x with Video2X.
 //! * `make_shorts` — several finished shorts in one call: one house style,
 //!   framing chosen from the footage, a cover thumbnail and a contact sheet
 //!   for each.
@@ -41,8 +42,10 @@ use detent_indexer::{
     IndexOptions, IndexStats, NoTranscript, SaliencyTracker, StaticTranscript, SubjectDetector,
     Transcriber,
 };
+use detent_renderer::upscale::{self, UpscaleModel, UpscaleOptions};
 use detent_renderer::{
-    Encoder, EncoderChoice, Quality, RenderMetrics, RenderMode, RenderOptions, Renderer, Tools,
+    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderMetrics, RenderMode, RenderOptions,
+    Renderer, Tools,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -119,6 +122,8 @@ Narrated Shorts (a voiceover over trailers or gameplay, no talking head): make_n
 Inspect each source with inspect_video first, plan one shot per line on the word it starts, mark the \
 2-6 words that should hit hard, colour names and numbers, take the bed from a trailer, and keep the \
 last line a complete sentence so the loop reads. Fix every FAIL in `report.findings`.
+Upscaling: once an edit is final and approved, upscale_video(path) makes a larger copy (1080x1920 to \
+2160x3840) with Video2X. It takes minutes per minute of video, so never run it on a draft.
 6. check_campaign(rules_path, timeline_path, video_path, caption) before posting a paid campaign clip; \
 fix every failed rule and relay the reminders to the user.
 Never invent pixel coordinates or FFmpeg filters; the schema does not accept them.";
@@ -347,6 +352,29 @@ pub struct ReviewRenderParams {
     /// texts drawn over captions or the headline.
     #[serde(default)]
     pub timeline_path: Option<String>,
+}
+
+/// `upscale_video` parameters.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpscaleParams {
+    /// The finished video.
+    pub path: String,
+    /// Output `.mp4` or `.mov` (default: `<name>-2x.mp4` beside it).
+    #[serde(default)]
+    pub output_path: Option<String>,
+    /// How many times larger (default 2).
+    #[serde(default)]
+    #[schemars(range(min = 2, max = 4))]
+    pub scale: Option<u32>,
+    /// `animation` (default) for games, anime, screens and captions;
+    /// `footage` for camera footage (many times slower); `fast` for a
+    /// quicker, softer result.
+    #[serde(default)]
+    pub model: UpscaleModel,
+    /// Quality of the final encode (default high).
+    #[serde(default)]
+    pub quality: Option<Quality>,
 }
 
 /// `make_narrated_short` parameters.
@@ -1671,6 +1699,40 @@ run it after render_timeline alongside inspect_video and fix the EDL for every i
             Err(e) => tool_error(format!("review worker failed: {e}")),
         }
     }
+
+    #[tool(
+        name = "upscale_video",
+        description = "Upscale a finished video 2, 3 or 4 times with Video2X (a separate free \
+program that must be installed and needs a Vulkan GPU): 1080x1920 becomes 2160x3840. Frames, timing \
+and audio stay the same, and the original file is kept. Slow (roughly 3-4 frames per second at \
+1080p on a mid-range GPU), so run it once, last, on the approved render. Returns the new file, both \
+sizes, the frame count, the time taken and notes; check it with inspect_video."
+    )]
+    async fn upscale_video(&self, Parameters(p): Parameters<UpscaleParams>) -> CallToolResult {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+            let input = Path::new(&p.path);
+            let defaults = UpscaleOptions::default();
+            let opts = UpscaleOptions {
+                scale: p.scale.unwrap_or(defaults.scale),
+                model: p.model,
+                quality: p.quality.unwrap_or(defaults.quality),
+                ..defaults
+            };
+            let output = p
+                .output_path
+                .map_or_else(|| upscale::default_output(input, opts.scale), PathBuf::from);
+            let info = FfmpegInfo::probe(state.render_tools.clone())?;
+            let r = upscale::upscale(&info, input, &output, &opts, &mut |_, _| {})?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => CallToolResult::success(vec![json_block(&v)]),
+            Ok(Err(e)) => tool_error(format!("upscale_video failed: {e:#}")),
+            Err(e) => tool_error(format!("upscale worker failed: {e}")),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1742,6 +1804,7 @@ mod tests {
             "fetch_broll",
             "brand_kit",
             "make_shorts",
+            "upscale_video",
         ] {
             assert!(names.contains(&n.to_owned()), "missing {n}: {names:?}");
         }

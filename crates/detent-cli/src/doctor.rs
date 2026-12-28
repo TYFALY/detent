@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Result, bail};
 use detent_mcp::models;
-use detent_renderer::{FfmpegInfo, Tools};
+use detent_renderer::{FfmpegInfo, Tools, upscale};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -224,6 +224,24 @@ pub fn run() -> Result<()> {
     match detent_mcp::make_detector() {
         Ok(_) => r.line(Status::Ok, "face detector", "built in"),
         Err(e) => r.line(Status::Warn, "face detector", &format!("unavailable ({e})")),
+    }
+
+    // Upscaling: optional.
+    match upscale::find_video2x() {
+        None => println!(
+            "[    ] upscaling: optional, Video2X not installed (https://github.com/k4yt3x/video2x)"
+        ),
+        Some(p) => match upscale::video2x_version(&p) {
+            Some(v) => r.line(Status::Ok, "upscaling", &format!("Video2X {v}")),
+            None => {
+                r.line(
+                    Status::Warn,
+                    "upscaling",
+                    &format!("{} does not run", p.display()),
+                );
+                r.fix("reinstall Video2X, or point DETENT_VIDEO2X at it");
+            }
+        },
     }
 
     println!();

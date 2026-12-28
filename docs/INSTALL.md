@@ -101,6 +101,18 @@ solved 5 clip(s) → 1080x1920@60.000 (45.18s), 7 adjustment(s)
 
 `detent schema edl` prints the JSON Schema the model is held to.
 
+## Upscaling (optional)
+
+`detent upscale` runs [Video2X](https://github.com/k4yt3x/video2x), a separate AGPL-3.0 program that detent neither bundles nor downloads. Install it from its [releases](https://github.com/k4yt3x/video2x/releases): an installer for Windows, an AppImage or package for Linux. There is no macOS build. It needs a GPU with Vulkan.
+
+detent looks for `video2x` on `PATH`, then in the folders the Windows installer uses. Anywhere else, or for the AppImage, set `DETENT_VIDEO2X` to the program:
+
+```bash
+export DETENT_VIDEO2X=/path/to/Video2X-x86_64.AppImage
+```
+
+`detent doctor` prints the version it found. Tested with Video2X 6.4.0 on Windows.
+
 ## Feature flags (`detent-indexer`)
 
 | Feature | Default | Effect |

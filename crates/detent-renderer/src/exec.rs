@@ -580,7 +580,7 @@ fn extra_inputs(
     }
 }
 
-fn absolute(p: &Path) -> Result<PathBuf> {
+pub(crate) fn absolute(p: &Path) -> Result<PathBuf> {
     if p.is_absolute() {
         return Ok(p.to_path_buf());
     }
@@ -624,7 +624,7 @@ fn keyframes(tools: &Tools, path: &Path) -> Result<Vec<i64>> {
 }
 
 /// Runs FFmpeg with `-progress pipe:1`, streaming progress to the callback.
-fn run_with_progress(
+pub(crate) fn run_with_progress(
     mut cmd: Command,
     output: &Path,
     expected_us: i64,

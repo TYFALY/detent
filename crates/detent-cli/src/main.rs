@@ -11,8 +11,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use detent_core::solver::Level;
 use detent_core::{EdlSolver, MediaIndex, ResolvedTimeline, SemanticEdl};
 use detent_indexer::ffmpeg::FfmpegTools;
+use detent_renderer::upscale::{self, UpscaleModel, UpscaleOptions};
 use detent_renderer::{
-    Encoder, EncoderChoice, Quality, RenderMode, RenderOptions, Renderer, Tools,
+    Encoder, EncoderChoice, FfmpegInfo, Quality, RenderError, RenderMode, RenderOptions, Renderer,
+    Tools,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -107,6 +109,12 @@ enum Cmd {
         /// 9.5 for Instagram's web upload limit.
         #[arg(long)]
         max_size_mb: Option<f64>,
+        /// Then upscale the finished file with Video2X into `<name>-2x.mp4`
+        /// (or 3 or 4 times: `--upscale 3`).
+        #[arg(long, value_name = "SCALE", num_args = 0..=1, default_missing_value = "2",
+              value_parser = clap::value_parser!(u32).range(2..=4),
+              conflicts_with_all = ["preview", "max_size_mb"])]
+        upscale: Option<u32>,
     },
     /// Rank the best short-form moments of an indexed file.
     Moments {
@@ -185,6 +193,11 @@ enum Cmd {
         /// Rebuild only the sound and remux it onto the existing output.
         #[arg(long)]
         audio_only: bool,
+        /// Then upscale the finished short with Video2X into `<name>-2x.mp4`
+        /// (or 3 or 4 times: `--upscale 3`).
+        #[arg(long, value_name = "SCALE", num_args = 0..=1, default_missing_value = "2",
+              value_parser = clap::value_parser!(u32).range(2..=4))]
+        upscale: Option<u32>,
     },
     /// Make several finished shorts in one go: house style, framing chosen
     /// from the footage, a cover thumbnail and a contact sheet each.
@@ -274,6 +287,33 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Upscale a finished video 2-4x with Video2X (a separate free program):
+    /// 1080x1920 becomes 2160x3840. The frames, timing and audio stay the same.
+    Upscale {
+        /// Finished video.
+        video: PathBuf,
+        /// Output `.mp4` or `.mov` (default: `<name>-2x.mp4` beside it).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// How many times larger: 2, 3 or 4.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..=4))]
+        scale: u32,
+        /// What the picture is.
+        #[arg(long, value_enum, default_value_t = UpscaleModelArg::Animation)]
+        model: UpscaleModelArg,
+        /// Quality of the final encode.
+        #[arg(long, value_enum, default_value_t = QualityArg::High)]
+        quality: QualityArg,
+        /// Encoder (default: best working hardware encoder).
+        #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
+        encoder: EncoderArg,
+        /// Vulkan device number, from `video2x -l` (default: the first).
+        #[arg(long)]
+        gpu: Option<u32>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve the MCP tools over stdio (for Claude Code / Claude Desktop).
     Mcp,
     /// Print a JSON Schema.
@@ -312,6 +352,16 @@ enum EncoderArg {
     Videotoolbox,
     Vaapi,
     X264,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum UpscaleModelArg {
+    /// Games, anime, screen recordings, burned-in captions.
+    Animation,
+    /// Camera footage; many times slower.
+    Footage,
+    /// Several times faster than `animation`, less detail.
+    Fast,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -420,9 +470,22 @@ fn main() -> Result<()> {
             preview,
             max_size_mb,
             out_dir,
+            upscale,
         } => {
             let jobs = render_jobs(&timeline, out, out_dir.as_deref())?;
-            render_all(&jobs, quality, encoder, preview, max_size_mb)
+            if upscale.is_some() {
+                need_video2x()?;
+            }
+            render_all(&jobs, quality, encoder, preview, max_size_mb)?;
+            for (_, out) in jobs.iter().filter(|_| upscale.is_some()) {
+                let opts = UpscaleOptions {
+                    scale: upscale.unwrap_or(2),
+                    encoder: encoder_choice(encoder),
+                    ..Default::default()
+                };
+                upscale_video(out, None, &opts, false)?;
+            }
+            Ok(())
         }
         Cmd::Moments {
             index,
@@ -470,6 +533,29 @@ fn main() -> Result<()> {
             timeline,
             json,
         } => review(&video, timeline.as_deref(), json),
+        Cmd::Upscale {
+            video,
+            out,
+            scale,
+            model,
+            quality,
+            encoder,
+            gpu,
+            json,
+        } => {
+            let opts = UpscaleOptions {
+                scale,
+                model: match model {
+                    UpscaleModelArg::Animation => UpscaleModel::Animation,
+                    UpscaleModelArg::Footage => UpscaleModel::Footage,
+                    UpscaleModelArg::Fast => UpscaleModel::Fast,
+                },
+                quality: quality_of(quality),
+                encoder: encoder_choice(encoder),
+                gpu,
+            };
+            upscale_video(&video, out, &opts, json)
+        }
         Cmd::Thumbnail {
             index,
             out,
@@ -515,7 +601,11 @@ fn main() -> Result<()> {
             plan,
             out,
             audio_only,
+            upscale,
         } => {
+            if upscale.is_some() {
+                need_video2x()?;
+            }
             let text = std::fs::read_to_string(&plan)
                 .with_context(|| format!("reading {}", plan.display()))?;
             let parsed: detent_core::narrate::NarratePlan = serde_json::from_str(&text)
@@ -559,6 +649,13 @@ fn main() -> Result<()> {
                 eprintln!("  note: {n}");
             }
             println!("{}", serde_json::to_string_pretty(&r)?);
+            if let Some(scale) = upscale {
+                let opts = UpscaleOptions {
+                    scale,
+                    ..Default::default()
+                };
+                upscale_video(Path::new(&r.report.output), None, &opts, false)?;
+            }
             Ok(())
         }
         Cmd::Shorts {
@@ -1064,13 +1161,7 @@ fn render(
     let renderer = Renderer::new(Tools::default())?;
     let opts = RenderOptions {
         quality: quality_of(quality),
-        encoder: match encoder {
-            EncoderArg::Auto => EncoderChoice::Auto,
-            EncoderArg::Nvenc => EncoderChoice::Force(Encoder::H264Nvenc),
-            EncoderArg::Videotoolbox => EncoderChoice::Force(Encoder::H264Videotoolbox),
-            EncoderArg::Vaapi => EncoderChoice::Force(Encoder::H264Vaapi),
-            EncoderArg::X264 => EncoderChoice::Force(Encoder::Libx264),
-        },
+        encoder: encoder_choice(encoder),
         mode: if preview {
             RenderMode::Preview
         } else {
@@ -1102,6 +1193,64 @@ fn render(
     );
     if let Some(k) = m.video_kbps {
         eprintln!("  size-capped encode at {k} kbit/s video");
+    }
+    Ok(())
+}
+
+fn encoder_choice(e: EncoderArg) -> EncoderChoice {
+    match e {
+        EncoderArg::Auto => EncoderChoice::Auto,
+        EncoderArg::Nvenc => EncoderChoice::Force(Encoder::H264Nvenc),
+        EncoderArg::Videotoolbox => EncoderChoice::Force(Encoder::H264Videotoolbox),
+        EncoderArg::Vaapi => EncoderChoice::Force(Encoder::H264Vaapi),
+        EncoderArg::X264 => EncoderChoice::Force(Encoder::Libx264),
+    }
+}
+
+/// Fails before a long render rather than after it.
+fn need_video2x() -> Result<()> {
+    if upscale::find_video2x()
+        .and_then(|p| upscale::video2x_version(&p))
+        .is_none()
+    {
+        return Err(RenderError::Video2xNotFound.into());
+    }
+    Ok(())
+}
+
+fn upscale_video(
+    video: &Path,
+    out: Option<PathBuf>,
+    opts: &UpscaleOptions,
+    json: bool,
+) -> Result<()> {
+    let out = out.unwrap_or_else(|| upscale::default_output(video, opts.scale));
+    let info = FfmpegInfo::probe(Tools::default())?;
+    let mut stderr = std::io::stderr();
+    let r = upscale::upscale(&info, video, &out, opts, &mut |stage, f| {
+        let _ = write!(stderr, "\r  {:<9} {:>5.1}%", stage.as_str(), f * 100.0);
+        let _ = stderr.flush();
+    });
+    eprintln!();
+    let r = r?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    eprintln!(
+        "{}x{} → {}x{} | {} frames | {} ({:.1} MB) in {:.0} s ({:.1} fps upscaling)",
+        r.from[0],
+        r.from[1],
+        r.to[0],
+        r.to[1],
+        r.frames,
+        r.output_path,
+        r.output_bytes as f64 / 1e6,
+        r.wall_ms as f64 / 1e3,
+        r.upscale_fps
+    );
+    for n in &r.notes {
+        eprintln!("  note: {n}");
     }
     Ok(())
 }
