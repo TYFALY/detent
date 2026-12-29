@@ -231,9 +231,12 @@ fn quality_score(tools: &Tools, file: &Path, reference: (&Path, &str)) -> Option
     score
 }
 
+/// The score in an FFmpeg log. `nan` or `inf` is no measurement: it would
+/// pass every `< GOOD_SCORE` check, so it reads as no score at all.
 fn parse_score(log: &str) -> Option<f64> {
     let rest = log.rsplit_once("VMAF score: ")?.1;
-    rest.split_whitespace().next()?.parse().ok()
+    let score: f64 = rest.split_whitespace().next()?.parse().ok()?;
+    score.is_finite().then_some(score)
 }
 
 /// Moves `new` to `video`'s name, keeping the old file beside it.
@@ -281,5 +284,41 @@ mod tests {
         let log = "frame=1\n[Parsed_libvmaf_4 @ 000] VMAF score: 98.912345\n";
         assert_eq!(parse_score(log), Some(98.912_345));
         assert_eq!(parse_score("No such filter: 'libvmaf'"), None);
+    }
+
+    #[test]
+    fn a_score_that_is_not_a_number_is_no_score() {
+        for bad in ["nan", "-nan", "inf", "NaN"] {
+            let log = format!("[Parsed_libvmaf_4 @ 000] VMAF score: {bad}\n");
+            assert_eq!(parse_score(&log), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_new_file_takes_the_name_and_the_render_moves_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("short.mp4");
+        let new = dir.path().join("short-detent-unfinished.mp4");
+        let kept = dir.path().join("short-detent-render.mp4");
+        std::fs::write(&video, "render").unwrap();
+        std::fs::write(&new, "finished").unwrap();
+        // Left by an earlier run of the same render.
+        std::fs::write(&kept, "older render").unwrap();
+        assert_eq!(put_in_place(&new, &video).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&video).unwrap(), "finished");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "render");
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_render_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("short.mp4");
+        std::fs::write(&video, "render").unwrap();
+        let missing = dir.path().join("short-detent-unfinished.mp4");
+        let e = put_in_place(&missing, &video).unwrap_err();
+        assert!(e.to_string().contains("short.mp4"), "{e}");
+        assert_eq!(std::fs::read_to_string(&video).unwrap(), "render");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
