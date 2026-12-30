@@ -33,6 +33,7 @@ pub mod models;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use base64::Engine as _;
 use detent_core::campaign::{CampaignReport, CampaignRules, CheckInput, VideoFacts};
 use detent_core::index::{DigestLimits, IndexDigest};
@@ -988,7 +989,8 @@ pub fn check_campaign_blocking(
     video: Option<&Path>,
     caption: Option<&str>,
 ) -> anyhow::Result<CampaignReport> {
-    let mut rules = CampaignRules::from_json(&std::fs::read_to_string(rules_path)?)?;
+    let mut rules = CampaignRules::from_json(&read_text_file(rules_path)?)
+        .with_context(|| format!("reading {}", rules_path.display()))?;
     if let Some(dir) = rules.video.footage_dir.clone() {
         let d = Path::new(&dir);
         let d = if d.is_absolute() {
@@ -999,7 +1001,7 @@ pub fn check_campaign_blocking(
         rules.video.footage_dir = Some(canonical(&d));
     }
     let mut tl = match timeline {
-        Some(p) => Some(ResolvedTimeline::from_json(&std::fs::read_to_string(p)?)?),
+        Some(p) => Some(read_timeline_file(p)?),
         None => None,
     };
     if let Some(t) = tl.as_mut() {
@@ -1060,6 +1062,17 @@ fn image_block(path: &Path) -> Option<ContentBlock> {
         base64::engine::general_purpose::STANDARD.encode(bytes),
         mime,
     ))
+}
+
+/// Reads a text file; a failure names the file.
+pub fn read_text_file(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Reads and parses a resolved timeline; a failure names the file.
+pub fn read_timeline_file(path: &Path) -> anyhow::Result<ResolvedTimeline> {
+    ResolvedTimeline::from_json(&read_text_file(path)?)
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 fn read_index(path: &str) -> Result<MediaIndex, String> {
@@ -1405,8 +1418,7 @@ reframing or captions are needed. Returns throughput metrics."
         };
         let tools = self.state.render_tools.clone();
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-            let text = std::fs::read_to_string(&p.resolved_timeline_path)?;
-            let t = ResolvedTimeline::from_json(&text)?;
+            let t = read_timeline_file(Path::new(&p.resolved_timeline_path))?;
             let opts = RenderOptions {
                 quality: p.quality,
                 encoder: p.encoder.map_or(EncoderChoice::Auto, EncoderChoice::Force),
@@ -1734,7 +1746,7 @@ run it after render_timeline alongside inspect_video and fix the EDL for every i
         let state = self.state.clone();
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
             let timeline = match &p.timeline_path {
-                Some(t) => Some(ResolvedTimeline::from_json(&std::fs::read_to_string(t)?)?),
+                Some(t) => Some(read_timeline_file(Path::new(t))?),
                 None => None,
             };
             let r = detent_renderer::review::review(
@@ -1881,6 +1893,27 @@ mod tests {
         let missing = d.path().join("missing.json").to_string_lossy().into_owned();
         let e = read_indexes(&missing, &[]).unwrap_err();
         assert!(e.starts_with(&format!("reading {missing}: ")), "{e}");
+    }
+
+    #[test]
+    fn timeline_and_rules_read_errors_name_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing.json");
+        let bad = d.path().join("bad.json");
+        std::fs::write(&bad, "{").unwrap();
+        for p in [&missing, &bad] {
+            let name = p.display().to_string();
+            let e = format!("{:#}", read_timeline_file(p).unwrap_err());
+            assert!(e.starts_with(&format!("reading {name}: ")), "{e}");
+            let e =
+                check_campaign_blocking(&FfmpegTools::default(), p, None, None, None).unwrap_err();
+            assert!(
+                format!("{e:#}").starts_with(&format!("reading {name}: ")),
+                "{e:#}"
+            );
+        }
+        let e = format!("{:#}", read_text_file(&missing).unwrap_err());
+        assert!(e.contains(&missing.display().to_string()), "{e}");
     }
 
     #[test]

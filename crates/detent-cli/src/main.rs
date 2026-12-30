@@ -514,7 +514,7 @@ fn main() -> Result<()> {
             json,
         } => {
             let caption = match caption_file {
-                Some(p) => Some(std::fs::read_to_string(p)?.trim().to_owned()),
+                Some(p) => Some(detent_mcp::read_text_file(&p)?.trim().to_owned()),
                 None => caption,
             };
             check(
@@ -571,7 +571,7 @@ fn main() -> Result<()> {
             use detent_core::thumbnail::{ThumbnailAspect, ThumbnailSpec, ThumbnailTextStyle};
             let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
             let spec = match spec {
-                Some(p) => serde_json::from_str::<ThumbnailSpec>(&std::fs::read_to_string(&p)?)
+                Some(p) => serde_json::from_str::<ThumbnailSpec>(&detent_mcp::read_text_file(&p)?)
                     .with_context(|| format!("reading {}", p.display()))?,
                 None => ThumbnailSpec {
                     text,
@@ -666,7 +666,7 @@ fn main() -> Result<()> {
         } => {
             let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u64;
             let plan: ShortsPlan = match plan {
-                Some(p) => serde_json::from_str(&std::fs::read_to_string(&p)?)
+                Some(p) => serde_json::from_str(&detent_mcp::read_text_file(&p)?)
                     .with_context(|| format!("reading {}", p.display()))?,
                 None => ShortsPlan::default(),
             };
@@ -758,10 +758,10 @@ fn main() -> Result<()> {
             use detent_mcp::brands;
             match action {
                 BrandCmd::Save { name, file } => {
-                    let kit = detent_core::brand::BrandKit::from_json(
-                        &std::fs::read_to_string(&file)
-                            .with_context(|| format!("reading {}", file.display()))?,
-                    )?;
+                    let kit = detent_core::brand::BrandKit::from_json(&detent_mcp::read_text_file(
+                        &file,
+                    )?)
+                    .with_context(|| format!("reading {}", file.display()))?;
                     let p = brands::save(&name, &kit)?;
                     println!("saved {name} → {}", p.display());
                 }
@@ -1006,7 +1006,8 @@ fn solve(
     for s in sources {
         idx.push(read_index_file(s)?);
     }
-    let mut edl = SemanticEdl::from_json(&std::fs::read_to_string(edl)?)?;
+    let mut edl = SemanticEdl::from_json(&detent_mcp::read_text_file(edl)?)
+        .with_context(|| format!("reading {}", edl.display()))?;
     if let Some(b) = brand {
         detent_mcp::brands::load(b)?.apply(&mut edl);
     }
@@ -1021,9 +1022,11 @@ fn solve(
         Err(e) => return Err(e.into()),
     };
     let out = out.unwrap_or_else(|| index.with_file_name("timeline.json"));
-    std::fs::write(&out, serde_json::to_vec_pretty(&res.timeline)?)?;
+    std::fs::write(&out, serde_json::to_vec_pretty(&res.timeline)?)
+        .with_context(|| format!("writing {}", out.display()))?;
     if let Some(p) = report {
-        std::fs::write(p, serde_json::to_vec_pretty(&res.report)?)?;
+        std::fs::write(&p, serde_json::to_vec_pretty(&res.report)?)
+            .with_context(|| format!("writing {}", p.display()))?;
     }
     let r = &res.report;
     eprintln!(
@@ -1164,10 +1167,7 @@ fn render(
     preview: bool,
     max_size_mb: Option<f64>,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(timeline)
-        .with_context(|| format!("reading {}", timeline.display()))?;
-    let t = ResolvedTimeline::from_json(&text)
-        .with_context(|| format!("reading {}", timeline.display()))?;
+    let t = detent_mcp::read_timeline_file(timeline)?;
     let renderer = Renderer::new(Tools::default())?;
     let opts = RenderOptions {
         quality: quality_of(quality),
@@ -1309,13 +1309,7 @@ fn upscale_video(
 }
 
 fn review(video: &Path, timeline: Option<&Path>, json: bool) -> Result<()> {
-    let timeline = timeline
-        .map(|p| -> Result<ResolvedTimeline> {
-            let text =
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            ResolvedTimeline::from_json(&text).with_context(|| format!("reading {}", p.display()))
-        })
-        .transpose()?;
+    let timeline = timeline.map(detent_mcp::read_timeline_file).transpose()?;
     let r = detent_renderer::review::review(&Tools::default(), video, timeline.as_ref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
@@ -1412,6 +1406,39 @@ mod tests {
         std::fs::write(&bad, "{").unwrap();
         let e = format!("{:#}", read_index_file(&bad).unwrap_err());
         assert!(e.contains(&bad.display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn solve_errors_name_the_edl_and_output_files() {
+        let d = tempfile::tempdir().unwrap();
+        let index = d.path().join("index.json");
+        let idx = detent_core::testkit::synthetic_index(10_000, 3);
+        std::fs::write(&index, serde_json::to_vec(&idx).unwrap()).unwrap();
+        let missing = d.path().join("missing-edl.json");
+        let e = format!(
+            "{:#}",
+            solve(&index, &[], &missing, None, None, None).unwrap_err()
+        );
+        assert!(e.contains(&missing.display().to_string()), "{e}");
+        let bad = d.path().join("bad-edl.json");
+        std::fs::write(&bad, "{").unwrap();
+        let e = format!(
+            "{:#}",
+            solve(&index, &[], &bad, None, None, None).unwrap_err()
+        );
+        assert!(e.contains(&bad.display().to_string()), "{e}");
+        let edl = d.path().join("edl.json");
+        std::fs::write(
+            &edl,
+            r#"{"clips":[{"start_ms":1000,"end_ms":4000,"hook_score":0.5,"editorial_note":"x"}]}"#,
+        )
+        .unwrap();
+        let out = d.path().join("no-such-dir").join("timeline.json");
+        let e = format!(
+            "{:#}",
+            solve(&index, &[], &edl, Some(out.clone()), None, None).unwrap_err()
+        );
+        assert!(e.contains(&out.display().to_string()), "{e}");
     }
 
     #[test]
