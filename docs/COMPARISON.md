@@ -38,7 +38,7 @@ Ordered by how much each gap costs a new user.
 
 ## Added in the latest round
 
-- Narrated shorts: `detent narrate` / `make_narrated_short` edits a voiceover over trailers, gameplay or images, the format faceless channels cut by hand. Shots start on words and stay inside one camera shot of the source; pauses over 120 ms are shortened; zooms, recorded effects and shakes are planned from a seed so they vary like a hand edit; the music bed is set to a measured gap under the voice; the last frame loops into the first; `check_edit` flags metronomic cuts, strict zoom alternation and effects on every cut. Tested by remaking a published 25 s Short from its plan: same shots, captions and loop, bed at 14.0 dB, -14.0 LUFS, QA clean, in 74 s.
+- Narrated shorts: `detent narrate` / `make_narrated_short` edits a voiceover over trailers, gameplay or images, the format faceless channels cut by hand. Shots start on words and stay inside one camera shot of the source; pauses over 120 ms are shortened; a clean voiceover gets only a low cut and light compression, noise removal runs only on a noisy one; zooms, recorded effects and shakes are planned from a seed so they vary like a hand edit; the music bed is set to a measured gap under the voice; the last frame loops into the first; `check_edit` flags metronomic cuts, strict zoom alternation and effects on every cut. Tested by remaking a published 25 s Short from its plan: same shots, captions and loop, bed at 14.0 dB, -14.0 LUFS, QA clean, in 74 s.
 
 ## Added in the round before that
 

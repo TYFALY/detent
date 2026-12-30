@@ -358,6 +358,21 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Whether a voiceover needs no noise removal: its quietest moments sit at
+/// least 40 dB under its loud speech.
+fn is_clean(vo: &Stereo) -> bool {
+    let mut lv: Vec<f64> = vo
+        .chunks(SR / 50)
+        .map(|c| (c.iter().map(|x| x[0] * x[0]).sum::<f64>() / c.len() as f64).sqrt())
+        .collect();
+    if lv.is_empty() {
+        return false;
+    }
+    lv.sort_by(f64::total_cmp);
+    let at = |q: f64| db(lv[((lv.len() - 1) as f64 * q) as usize].max(1e-6));
+    at(0.95) - at(0.05) >= 40.0
+}
+
 /// How far the bed sits under the voice (dB), over the loudest 40% of
 /// speech, 0.4 s windows.
 fn bed_gap(vo: &[[f64; 2]], bed: &[[f64; 2]], speaking: &[bool]) -> f64 {
@@ -718,17 +733,29 @@ fn render_audio(
     // FFmpeg has arnndn, else VoiceClean's FFT denoiser. arnndn fills a last
     // block shorter than 480 samples with full-scale garbage (a pop at the
     // end of the voice), so the input is padded to whole blocks first.
-    let studio = FfmpegInfo::probe(tools.clone()).is_ok_and(|i| i.supports_voice_studio());
-    let chain = if studio {
+    // A recording that is already clean skips all of that: denoising, gating
+    // and heavy compression only take detail away and make it sound robotic.
+    let clean = is_clean(&decode(tools, &abs(&plan.voiceover), 0.0, None)?);
+    let studio =
+        !clean && FfmpegInfo::probe(tools.clone()).is_ok_and(|i| i.supports_voice_studio());
+    let chain = if clean {
+        ""
+    } else if studio {
         let (name, bytes) = crate::graph::VOICE_MODEL;
         std::fs::write(work.join(name), bytes).map_err(io_err(work))?;
         "highpass=f=80,aformat=sample_fmts=fltp,asetnsamples=n=480:p=1,arnndn=m=voice.rnnn:mix=0.9,agate=threshold=0.02:ratio=2:range=0.25:attack=5:release=250:knee=4,"
     } else {
         "highpass=f=80,afftdn=nr=20:nf=-45,"
     };
-    let fx = format!(
-        "{chain}deesser=i=0.4:f=0.5,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,alimiter=limit=0.9:attack=3:release=40:level=disabled"
-    );
+    let fx = if clean {
+        s(
+            "highpass=f=70,acompressor=threshold=0.18:ratio=2:attack=12:release=160:knee=6,alimiter=limit=0.95:attack=3:release=60:level=disabled",
+        )
+    } else {
+        format!(
+            "{chain}deesser=i=0.4:f=0.5,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=0.1:ratio=3:attack=5:release=150:makeup=1.5,alimiter=limit=0.9:attack=3:release=40:level=disabled"
+        )
+    };
     let mut a = raw_in(&work.join("vo_t.f32"));
     a.extend([s("-af"), fx, s("-ar"), SR.to_string(), s("vo_proc.wav")]);
     run_ffmpeg(tools, work, &a)?;
@@ -740,7 +767,9 @@ fn render_audio(
         0.0,
     );
 
-    // Ride the voice level (a gentle leveller, ±6/9 dB), then set it to VL.
+    // Ride the voice level (a gentle leveller, ±6/9 dB, half that on a clean
+    // recording), then set it to VL.
+    let (down, up) = if clean { (-3.0, 4.5) } else { (-6.0, 9.0) };
     let venv = env(&vo, 0.20);
     let vmax = venv.iter().copied().fold(0.0, f64::max);
     let speaking: Vec<bool> = venv
@@ -759,7 +788,7 @@ fn render_audio(
         .zip(&speaking)
         .map(|(v, sp)| {
             if *sp {
-                (db(target) - db(*v)).clamp(-6.0, 9.0)
+                (db(target) - db(*v)).clamp(down, up)
             } else {
                 0.0
             }
@@ -1197,5 +1226,22 @@ mod tests {
         assert_eq!(lib["hit"].len(), 1);
         assert_eq!(lib["swoosh"].len(), 2);
         assert_eq!(lib["whoosh"].len(), 3);
+    }
+
+    #[test]
+    fn only_a_noisy_voiceover_is_denoised() {
+        let take = |noise: f64| -> Stereo {
+            (0..SR * 4)
+                .map(|i| {
+                    let talking = (i / (SR / 2)).is_multiple_of(2);
+                    let hiss = if i % 2 == 0 { noise } else { -noise };
+                    let v = f64::from(u8::from(talking)) * 0.3 * (i as f64 * 0.03).sin() + hiss;
+                    [v, v]
+                })
+                .collect()
+        };
+        assert!(is_clean(&take(0.0005)));
+        assert!(!is_clean(&take(0.01)));
+        assert!(!is_clean(&Vec::new()));
     }
 }
