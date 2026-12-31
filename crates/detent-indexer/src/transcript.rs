@@ -178,6 +178,23 @@ fn segment_words(seg: XSegment) -> Vec<WordToken> {
     out
 }
 
+/// Shortest 16 kHz input handed to whisper.cpp. Below 1 s it returns no
+/// segments at all ("input is too short … consider padding the input audio
+/// with silence"); 1.1 s leaves a margin over its 10 ms mel-frame rounding.
+pub const WHISPER_MIN_SAMPLES: usize = 17_600;
+
+/// Silent samples to append so `len` samples of 16 kHz audio reach
+/// [`WHISPER_MIN_SAMPLES`]. Short speech (a clip under a second, or the last
+/// window of a long one) is padded and transcribed instead of dropped; empty
+/// audio stays empty.
+pub fn whisper_padding(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        WHISPER_MIN_SAMPLES.saturating_sub(len)
+    }
+}
+
 /// Splits a sample stream into windows of at most `max_len` samples, cutting
 /// at the quietest 10 ms hop in the last `search` samples of each window.
 #[derive(Debug, Clone)]
@@ -252,6 +269,17 @@ impl PauseChunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_audio_is_padded_to_what_whisper_accepts() {
+        assert_eq!(whisper_padding(0), 0, "no audio is not padded into some");
+        assert_eq!(whisper_padding(8_000), WHISPER_MIN_SAMPLES - 8_000);
+        assert_eq!(whisper_padding(1) + 1, WHISPER_MIN_SAMPLES);
+        assert_eq!(whisper_padding(WHISPER_MIN_SAMPLES), 0);
+        assert_eq!(whisper_padding(28 * 16_000), 0);
+        // More than whisper.cpp's 1 s floor (100 mel frames of 10 ms).
+        const { assert!(WHISPER_MIN_SAMPLES > 16_000) };
+    }
 
     #[test]
     fn parses_native_and_whisperx_layouts() {

@@ -15,7 +15,7 @@ use detent_core::index::WordToken;
 use serde::Deserialize;
 
 use crate::error::{IndexError, Result};
-use crate::transcript::Transcriber;
+use crate::transcript::{Transcriber, whisper_padding};
 
 /// Sample rate whisper.cpp expects.
 pub const RATE: u32 = 16_000;
@@ -146,10 +146,16 @@ impl Transcriber for WhisperCli {
         let Some(mut w) = self.wav.take() else {
             return Ok(Vec::new());
         };
-        // whisper.cpp needs at least ~1 s of audio.
-        if self.samples < u64::from(RATE) {
+        if self.samples == 0 {
             return Ok(Vec::new());
         }
+        // whisper.cpp ignores input under 1 s: pad a short recording with
+        // silence rather than lose the words in it.
+        let len = usize::try_from(self.samples).unwrap_or(usize::MAX);
+        let pad = whisper_padding(len);
+        w.write_all(&vec![0_u8; pad * 2])
+            .map_err(IndexError::Pipe)?;
+        self.samples += pad as u64;
         let data_bytes = u32::try_from(self.samples * 2).map_err(|_| {
             IndexError::Transcriber("audio longer than a WAV file can hold (~37 h)".into())
         })?;
@@ -310,6 +316,61 @@ mod tests {
     fn picks_language_from_model_name() {
         assert_eq!(default_language(Path::new("m/ggml-base.en.bin")), "en");
         assert_eq!(default_language(Path::new("ggml-large-v3.bin")), "auto");
+    }
+
+    /// A stand-in `whisper-cli` that keeps a copy of the WAV it was given and
+    /// answers with one word.
+    #[cfg(unix)]
+    fn fake_whisper(dir: &Path) -> WhisperCli {
+        use std::os::unix::fs::PermissionsExt;
+        let seen = dir.join("seen.wav");
+        let bin = dir.join("whisper-cli");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -f) wav=\"$2\";; -of) of=\"$2\";; esac; shift; done\n\
+                 cp \"$wav\" '{}'\n\
+                 printf '%s' '{{\"transcription\":[{{\"offsets\":{{\"from\":100,\"to\":400}},\"text\":\" yes\"}}]}}' > \"$of.json\"\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = dir.join("ggml-tiny.en.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let mut cfg = WhisperCliConfig::new(model);
+        cfg.binary = bin;
+        WhisperCli::new(cfg).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_under_a_second_is_padded_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut asr = fake_whisper(dir.path());
+        // 0.6 s of a "yes": whisper.cpp returns nothing for under 1 s, so
+        // this used to come back as no words without whisper-cli running.
+        asr.push(&vec![0.25; 9_600]).unwrap();
+        let words = asr.finish().unwrap();
+        assert_eq!(words.len(), 1, "{words:?}");
+        assert_eq!((words[0].word.as_str(), words[0].start_ms), ("yes", 100));
+        let wav = std::fs::read(dir.path().join("seen.wav")).unwrap();
+        let samples = crate::transcript::WHISPER_MIN_SAMPLES;
+        assert_eq!(wav.len(), 44 + samples * 2);
+        let data = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
+        assert_eq!(data as usize, samples * 2, "header counts the padding");
+        let pcm = &wav[44..];
+        assert_eq!(&pcm[..2], &8_192_i16.to_le_bytes(), "speech kept first");
+        assert!(pcm[9_600 * 2..].iter().all(|&b| b == 0), "then silence");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_audio_does_not_run_whisper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut asr = fake_whisper(dir.path());
+        assert!(asr.finish().unwrap().is_empty());
+        assert!(!dir.path().join("seen.wav").exists());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use whisper_rs::{
 };
 
 use crate::error::{IndexError, Result};
-use crate::transcript::{PauseChunker, Transcriber};
+use crate::transcript::{PauseChunker, Transcriber, whisper_padding};
 
 /// Sample rate whisper.cpp expects.
 pub const WHISPER_RATE: u32 = 16_000;
@@ -126,11 +126,11 @@ impl Transcriber for WhisperTranscriber {
     }
 
     fn finish(&mut self) -> Result<Vec<WordToken>> {
-        if let Some((off, chunk)) = self.chunker.flush() {
-            // whisper.cpp needs at least ~1 s of audio.
-            if chunk.len() >= WHISPER_RATE as usize {
-                self.run(off, &chunk)?;
-            }
+        if let Some((off, mut chunk)) = self.chunker.flush() {
+            // whisper.cpp ignores input under 1 s: pad the last window with
+            // silence rather than lose the words in it.
+            chunk.resize(chunk.len() + whisper_padding(chunk.len()), 0.0);
+            self.run(off, &chunk)?;
         }
         let mut words = std::mem::take(&mut self.words);
         words.sort_by_key(|w| w.start_ms);
