@@ -359,18 +359,21 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// Whether a voiceover needs no noise removal: its quietest moments sit at
-/// least 40 dB under its loud speech.
+/// least 30 dB under its loud speech. Only the quietest 1% counts, because a
+/// tightly trimmed take has hardly any pauses left to hear the room in, and
+/// digital silence is skipped, because padding says nothing about the room.
 fn is_clean(vo: &Stereo) -> bool {
     let mut lv: Vec<f64> = vo
         .chunks(SR / 50)
         .map(|c| (c.iter().map(|x| x[0] * x[0]).sum::<f64>() / c.len() as f64).sqrt())
+        .filter(|l| *l > 1e-5)
         .collect();
     if lv.is_empty() {
         return false;
     }
     lv.sort_by(f64::total_cmp);
     let at = |q: f64| db(lv[((lv.len() - 1) as f64 * q) as usize].max(1e-6));
-    at(0.95) - at(0.05) >= 40.0
+    at(0.95) - at(0.01) >= 30.0
 }
 
 /// How far the bed sits under the voice (dB), over the loudest 40% of
@@ -1230,18 +1233,21 @@ mod tests {
 
     #[test]
     fn only_a_noisy_voiceover_is_denoised() {
-        let take = |noise: f64| -> Stereo {
+        let take = |noise: f64, pause: usize| -> Stereo {
             (0..SR * 4)
                 .map(|i| {
-                    let talking = (i / (SR / 2)).is_multiple_of(2);
+                    let talking = i % SR >= pause;
                     let hiss = if i % 2 == 0 { noise } else { -noise };
                     let v = f64::from(u8::from(talking)) * 0.3 * (i as f64 * 0.03).sin() + hiss;
                     [v, v]
                 })
                 .collect()
         };
-        assert!(is_clean(&take(0.0005)));
-        assert!(!is_clean(&take(0.01)));
+        assert!(is_clean(&take(0.0005, SR / 2)));
+        assert!(!is_clean(&take(0.01, SR / 2)));
+        // Trimmed tight: only 4% of the take is a pause.
+        assert!(is_clean(&take(0.0005, SR / 25)));
+        assert!(!is_clean(&take(0.01, SR / 25)));
         assert!(!is_clean(&Vec::new()));
     }
 }
