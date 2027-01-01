@@ -88,7 +88,7 @@ detent only goes online to download the speech model once, and when you ask it f
 |---|---|
 | [Install](docs/INSTALL.md) | From source, speech models, GPU builds, feature flags |
 | [Guide](docs/GUIDE.md) | Every feature, with commands |
-| [MCP and edit format](docs/MCP.md) | The 14 tools and the JSON your assistant writes |
+| [MCP and edit format](docs/MCP.md) | The 19 tools and the JSON your assistant writes |
 | [Architecture](docs/ARCHITECTURE.md) | How the solver works, edge cases, limitations |
 | [Benchmarks and tests](docs/BENCHMARKS.md) | Numbers, and how to reproduce them |
 | [Comparison](docs/COMPARISON.md) | Against OpusClip, Submagic, Vizard, Descript and CapCut, including where they are better |

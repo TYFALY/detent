@@ -40,7 +40,7 @@ flowchart LR
 | `detent-core` | `MediaIndex`, `SemanticEdl` schema, streaming DSP, spring camera, caption chunker, `EdlSolver`, `ResolvedTimeline` + invariant checker | none (pure) |
 | `detent-indexer` | Decoder traits, FFmpeg streaming decoders, shot detection, face detection (pure Rust) with saliency fallback, freeze and timestamp-gap detection, contact sheets, `whisper` / `onnx` adapters | FFmpeg child processes |
 | `detent-renderer` | Encoder discovery, filtergraph compiler, render execution (EDLs over 32 clips render in lossless FFV1 batches, then one join pass applies the cross-batch crossfades, grade and captions), stream-copy preview, render QA (`review`) | FFmpeg child processes |
-| `detent-mcp` | `rmcp` stdio server with thirteen tools; first-run speech-model download, stock B-roll, brand kits | stdio, HTTPS (model and B-roll downloads via `curl`) |
+| `detent-mcp` | `rmcp` stdio server with nineteen tools; first-run speech-model download, stock B-roll, YouTube research, brand kits | stdio, HTTPS (downloads, search suggestions, Shorts search and Google Trends via `curl`, YouTube pages via `yt-dlp`) |
 | `detent-cli` | `detent index · moments · solve · render · shorts · thumbnail · brand · broll · check · review · doctor · mcp · schema · encoders · bench` | filesystem |
 
 ## The solver: math and invariants

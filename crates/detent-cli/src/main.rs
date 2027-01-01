@@ -2,6 +2,7 @@
 
 mod bench;
 mod doctor;
+mod research;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -257,6 +258,12 @@ enum Cmd {
         /// Download folder.
         #[arg(short, long, default_value = "broll")]
         out: PathBuf,
+    },
+    /// Free YouTube research: search phrases, competitor channels and video
+    /// tags. Needs yt-dlp; no API key or account.
+    Research {
+        #[command(subcommand)]
+        what: research::ResearchCmd,
     },
     /// Check a clip against a campaign's rules before posting.
     Check {
@@ -816,6 +823,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Research { what } => research::run(what),
         Cmd::Encoders => {
             let info = detent_renderer::FfmpegInfo::probe(Tools::default())?;
             println!(

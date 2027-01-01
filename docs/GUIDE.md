@@ -19,6 +19,7 @@ Every feature, and the commands that drive it. `detent schema edl` prints the fu
 | Captions that hold attention | 2-5 word blocks split by a line-breaking DP (never "THE HIGHEST IT / WAS"), `BoldPop`, `Karaoke`, or one word at a time with `WordBounce` (yellow) or `WordPunch` (white, slams in from 130%), keywords colour-coded with `word_colors`, inside platform safe zones. Your own `font` and `highlight_color` |
 | Emoji captions | `captions.emoji: true` pops a colour emoji above the caption on words it recognises (80 built in, from "money" 💰 to "mistake" ❌; `detent schema emoji` lists them), at most one per block and never twice in 6 s, animated with `emoji_motion` (`Pop`, `Bounce`, `Wiggle` or `Float`). `emoji_words` pins your own. The emoji are Twemoji drawn into the video, so they look the same on every machine. `sound.emoji_sfx` and `keyword_sfx` add a pop or ding under them |
 | Captions in another language | `caption_lines` replaces the automatic captions with your own lines at source times (your assistant translates the transcript and keeps the timings); they follow the cuts and speed changes like the words do |
+| YouTube research | `detent research` compares search phrases (`keyword`), finds what works across competitors (`niche`, `channel`), reads what viewers ask for (`audience`) and a video's tags (`video`). Free, with no API key or account; see [YouTube research](#youtube-research) |
 | Stock B-roll | `detent broll "city at night"` / `fetch_broll` downloads royalty-free videos or photos from Pexels or Pixabay (free API key), portrait first, at 1080p or the closest size, ready for `inserts` |
 | Show the receipts (B-roll) | `inserts`: images or video clips pop over the A-roll as yellow-bordered cards (50% → 105% → 100% in 0.16 s), or cut to full-frame cutaways while the voice keeps playing |
 | Sound design | `sound`: synthesised whoosh or click on every cut between clips and on cutaways (not on `tighten` jump cuts), a pop on every card, and your music track normalised, laid ~20 dB under the voice and ducked while someone talks |
@@ -213,3 +214,31 @@ This writes `short-2x.mp4` beside the original, so 1080x1920 becomes 2160x3840. 
 Only the picture goes through Video2X. detent copies the audio from the original without re-encoding it, keeps the colour tags, and adds a few spare frames at the end that it trims afterwards, because Video2X can lose the last ones. The result is only written when it has the same number of frames as the original. HDR video is refused, since Video2X would flatten it.
 
 Upscaling sharpens edges; it cannot bring back detail that was never recorded, and it can smooth fine texture. Watch the result before you post it.
+
+## YouTube research
+
+Needs [yt-dlp](INSTALL.md#youtube-research-optional). Every command takes `--json`.
+
+```sh
+detent research keyword "minecraft redstone" "minecraft farm" --channel @you
+detent research keyword "minecraft redstone" --expand   # also "minecraft redstone a" to "z"
+detent research niche @one @two @three -n 30 --track
+detent research channel @one -n 20
+detent research audience https://www.youtube.com/watch?v=ID
+detent research video https://www.youtube.com/watch?v=ID
+```
+
+**Keyword.** Compare two to five phrases at once. You get the videos that rank, this month's new ones, YouTube's suggestions, Google Trends interest, rising searches, the position of your channel and a list of tags that fits YouTube's 500 characters. The scores (0-100):
+
+- **Demand:** the median views per day of the ranking videos, on a log scale. 10 a day is 21, 1,000 is 60, 100,000 is 100.
+- **Search interest:** Google Trends' average for YouTube searches over 90 days. 100 is the most searched phrase of the same command, so it needs at least two phrases.
+- **Competition:** 40% is the share of ranking videos with every word of the phrase in the title, 30% their median views on a log scale, 30% the share from channels with 100,000 subscribers or more.
+- **Opportunity:** 50% demand, 20% search interest and 30% of what competition leaves. Without Google Trends it is 60% demand and 40% of what competition leaves.
+
+**Niche.** Each video is measured against its own channel's median, so small and big channels count the same. A title word must be used by three videos and, with several channels, by two of them. The patterns show what went together with more views, not what caused them.
+
+**Tracking.** `--track` saves today's views in `.detent/views.jsonl` in your home folder (`DETENT_RESEARCH_DIR` changes the folder) and shows what each video gained since the last tracked run at least an hour earlier.
+
+What to keep in mind: YouTube does not publish search volume, so the scores only compare phrases with each other. Search results show rounded views and ages, and can differ for each viewer. A channel's `outlier` is a video's views divided by the median of its uploads that are at least two days old.
+
+Only public data is read, a few requests at a time, without a sign-in or your browser's cookies. YouTube's Shorts search and Google Trends have no official free API; they can change or refuse requests at any time, and the result then says what is missing.

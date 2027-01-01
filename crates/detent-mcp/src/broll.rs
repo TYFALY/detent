@@ -283,7 +283,7 @@ pub fn parse_pixabay(body: &str, kind: MediaKind) -> anyhow::Result<Vec<Candidat
 }
 
 /// Percent-encodes a query-string value.
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -346,7 +346,17 @@ fn cfg_quote(s: &str) -> String {
 
 /// GETs `url` with curl, URL and headers on stdin. `out` writes the body to a
 /// file instead of returning it.
-fn curl(url: &str, headers: &[String], out: Option<&Path>) -> anyhow::Result<String> {
+pub(crate) fn curl(url: &str, headers: &[String], out: Option<&Path>) -> anyhow::Result<String> {
+    curl_with(url, headers, out, &[])
+}
+
+/// [`curl`] with more curl options, as `(long name, value)`.
+pub(crate) fn curl_with(
+    url: &str,
+    headers: &[String],
+    out: Option<&Path>,
+    options: &[(&str, &str)],
+) -> anyhow::Result<String> {
     let mut cfg = format!(
         "url = {}\nfail\nsilent\nshow-error\nlocation\nretry = 2\nconnect-timeout = 20\n",
         cfg_quote(url)
@@ -356,6 +366,9 @@ fn curl(url: &str, headers: &[String], out: Option<&Path>) -> anyhow::Result<Str
     }
     if let Some(o) = out {
         cfg.push_str(&format!("output = {}\n", cfg_quote(&o.to_string_lossy())));
+    }
+    for (k, v) in options {
+        cfg.push_str(&format!("{k} = {}\n", cfg_quote(v)));
     }
     let mut child = Command::new("curl")
         .args(["-K", "-"])

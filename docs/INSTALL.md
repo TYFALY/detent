@@ -123,3 +123,7 @@ export DETENT_VIDEO2X=/path/to/Video2X-x86_64.AppImage
 | `faces` | yes | Built-in face detection: the UltraFace RFB-320 model (MIT, 1.2 MB) is embedded and run by the pure-Rust `tract` engine at ~25 ms per frame. Frames are letterboxed (no distortion), deduplicated with NMS, and one primary face is followed with hysteresis so the camera does not hop between people. A new face must be seen in two scans in a row before the camera moves to it, a missed face holds the framing for 1.5 s, and with nobody in shot the motion-saliency tracker takes over. Set `DETENT_SUBJECTS=saliency` to use the heuristic alone |
 | `onnx` | no | The same UltraFace pipeline through `ort`, with ONNX Runtime loaded at run time (`ORT_DYLIB_PATH`). Set `DETENT_FACE_MODEL=version-RFB-320.onnx` to use it |
 | `whisper-metal` / `whisper-cuda` / `whisper-vulkan` | no | `whisper` with whisper.cpp's GPU backend (Apple Metal, NVIDIA CUDA or Vulkan). The same features exist on `detent-cli` and `detent-mcp`. `DETENT_WHISPER_GPU=0` falls back to the CPU at run time |
+
+## YouTube research (optional)
+
+`detent research` and the five research tools use [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/Installation), which is free: `winget install yt-dlp.yt-dlp` on Windows, `brew install yt-dlp` on macOS. Set `DETENT_YT_DLP` if it is not on your PATH. No API key or account is needed.
