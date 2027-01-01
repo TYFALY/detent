@@ -337,6 +337,8 @@ mod file {
 
     /// Renders a contact sheet for `[start_ms, end_ms)` (used for targeted
     /// visual verification). Decoding stops as soon as the grid is full.
+    /// A range starting at or after the end of the media is an error
+    /// ([`IndexError::RangePastEnd`]); an end past it is clamped.
     pub fn contact_sheet_range(
         tools: &FfmpegTools,
         path: &Path,
@@ -350,6 +352,13 @@ mod file {
         let v = source
             .video
             .ok_or_else(|| IndexError::Probe("no video stream".into()))?;
+        if start_ms >= source.duration_ms {
+            return Err(IndexError::RangePastEnd {
+                path: crate::probe::display_path(path),
+                start_ms,
+                duration_ms: source.duration_ms,
+            });
+        }
         let end_ms = end_ms.min(source.duration_ms).max(start_ms + 1);
         let (w, h) = analysis_dims(tile_width, v.width, v.height);
         let tiles = u64::from(grid.0 * grid.1).max(1);

@@ -105,6 +105,33 @@ fn renders_range_contact_sheet() {
     assert_eq!(img.width(), 3 * 96);
 }
 
+/// A range that starts at or after the end of the media is an error naming
+/// the duration, not a sheet of black tiles.
+#[test]
+fn range_contact_sheet_past_the_end_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(path) = make_fixture(dir.path()) else {
+        return;
+    };
+    let tools = FfmpegTools::from_env();
+    let out = dir.path().join("late.jpg");
+    for start in [6_000, 9_000, u64::MAX] {
+        let err = contact_sheet_range(
+            &tools,
+            &path,
+            start,
+            start.saturating_add(1_000),
+            (2, 2),
+            96,
+            &out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ends at"), "{start}: {err}");
+    }
+    assert!(!out.exists());
+}
+
 /// A real FFmpeg cross-dissolve (0.8 s from 2.6 s) and a fade through
 /// black (0.8 s from 4.8 s) are each found once, mid-transition.
 #[test]

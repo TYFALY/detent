@@ -38,6 +38,17 @@ pub enum IndexError {
     #[error("{0} has no audio or video stream")]
     NoStreams(String),
 
+    /// A requested time range starts at or after the end of the media.
+    #[error("range starts at {start_ms} ms but {path} ends at {duration_ms} ms")]
+    RangePastEnd {
+        /// Media file.
+        path: String,
+        /// Requested start (ms).
+        start_ms: u64,
+        /// Media duration (ms).
+        duration_ms: u64,
+    },
+
     /// Filesystem error.
     #[error("I/O error on {path}: {source}")]
     Io {
