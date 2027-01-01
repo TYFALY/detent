@@ -581,7 +581,7 @@ fn score(f: Found) -> KeywordReport {
     let competition = competition_score(
         exact_titles as f64 / results.max(1) as f64,
         median_views.unwrap_or(0.0),
-        (!known.is_empty()).then(|| big as f64 / known.len() as f64),
+        (!known.is_empty()).then_some(big as f64 / known.len() as f64),
     );
     if results < 5 {
         notes.push(format!(
