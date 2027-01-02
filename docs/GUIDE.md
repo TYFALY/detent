@@ -217,7 +217,7 @@ Upscaling sharpens edges; it cannot bring back detail that was never recorded, a
 
 ## YouTube research
 
-Needs [yt-dlp](INSTALL.md#youtube-research-optional). Every command takes `--json`.
+Needs [yt-dlp](INSTALL.md#youtube-research-optional). Every command takes `--json`. Channels are an `@handle`, a `UC...` id or a channel link; videos are an id or a `youtube.com` / `youtu.be` link, with or without `https://`.
 
 ```sh
 detent research keyword "minecraft redstone" "minecraft farm" --channel @you

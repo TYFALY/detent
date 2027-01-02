@@ -300,11 +300,26 @@ fn two_letters(s: Option<&str>, default: &str) -> anyhow::Result<String> {
     }
 }
 
-/// The path of a youtube.com link, without host, query and fragment.
+/// Splits a link into host and path. The scheme is optional, as in a link
+/// copied from a share sheet ("youtube.com/@name").
+fn host_and_path(s: &str) -> Option<(&str, &str)> {
+    let rest = s
+        .strip_prefix("https://")
+        .or(s.strip_prefix("http://"))
+        .unwrap_or(s);
+    rest.split_once('/')
+}
+
+/// The path of a youtube.com link, after the host.
 fn youtube_path(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix("https://").or(s.strip_prefix("http://"))?;
-    let (host, path) = rest.split_once('/')?;
+    let (host, path) = host_and_path(s)?;
     matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com").then_some(path)
+}
+
+/// The path of a youtu.be short link, after the host.
+fn short_link_path(s: &str) -> Option<&str> {
+    let (host, path) = host_and_path(s)?;
+    matches!(host, "youtu.be" | "www.youtu.be").then_some(path)
 }
 
 fn is_id(s: &str, len: usize) -> bool {
@@ -344,7 +359,7 @@ fn video_url(s: &str) -> anyhow::Result<String> {
     let s = s.trim();
     let id = if is_id(s, 11) {
         Some(s)
-    } else if let Some(p) = s.strip_prefix("https://youtu.be/") {
+    } else if let Some(p) = short_link_path(s) {
         p.split(['?', '#', '/']).next()
     } else if let Some(p) = youtube_path(s) {
         if let Some(q) = p.strip_prefix("watch?") {
@@ -991,8 +1006,11 @@ mod tests {
                 "https://youtube.com/channel/UCabcdefghijklmnopqrstuv/videos",
                 "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             ),
+            // Copied without the scheme.
+            ("www.youtube.com/@abc", "https://www.youtube.com/@abc"),
+            ("youtube.com/@abc/videos", "https://www.youtube.com/@abc"),
         ] {
-            assert_eq!(channel_url(s).unwrap(), want);
+            assert_eq!(channel_url(s).unwrap(), want, "{s}");
         }
         for s in [
             "",
@@ -1001,6 +1019,7 @@ mod tests {
             "--exec=x",
             "@a b",
             "https://evil.com/@abc",
+            "evil.com/@abc",
             "file:///etc/passwd",
         ] {
             assert!(channel_url(s).is_err(), "{s}");
@@ -1011,6 +1030,10 @@ mod tests {
             "https://youtu.be/abcDEF_-123?t=4",
             "https://www.youtube.com/watch?list=x&v=abcDEF_-123",
             "https://youtube.com/shorts/abcDEF_-123",
+            "youtu.be/abcDEF_-123",
+            "https://www.youtu.be/abcDEF_-123",
+            "youtube.com/watch?v=abcDEF_-123",
+            "m.youtube.com/shorts/abcDEF_-123?feature=share",
         ] {
             assert_eq!(video_url(s).unwrap(), want, "{s}");
         }
@@ -1018,6 +1041,8 @@ mod tests {
             "",
             "short",
             "https://evil.com/watch?v=abcDEF_-123",
+            "evil.com/watch?v=abcDEF_-123",
+            "notyoutu.be/abcDEF_-123",
             "https://youtu.be/",
         ] {
             assert!(video_url(s).is_err(), "{s}");
